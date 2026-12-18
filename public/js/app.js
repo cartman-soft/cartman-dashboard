@@ -14,6 +14,18 @@ class CartmanApp {
     console.log('[App] Initializing Cartman Dashboard...');
     this.bindGlobalEvents();
 
+    // Sync public runtime mode (e.g. Public Demo lock) from /api/status
+    try {
+      const statusRes = await fetch('/api/status');
+      if (statusRes.ok) {
+        const statusData = await statusRes.json().catch(() => ({}));
+        window.isDemoMode = Boolean(statusData.isDemoMode);
+        window.isReadOnlyEnv = Boolean(statusData.isReadOnly);
+      }
+    } catch (e) {
+      // Ignore network error during initial status probe
+    }
+
     // Check authentication before loading private views
     const isAuthenticated = await this.ensureAuthenticated();
     if (isAuthenticated) {

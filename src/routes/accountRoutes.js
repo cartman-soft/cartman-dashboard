@@ -2,12 +2,13 @@ const express = require('express');
 const router = express.Router();
 const { requireAuth, requireRole, logAudit } = require('../auth/middleware');
 const { db, TABLES } = require('../db');
+const { AccountRegistry } = require('../registry/accountRegistry');
 const MarketplaceAdapters = require('../integrations/marketplaceAdapters');
 const { syncScheduler } = require('../integrations/syncScheduler');
 
 // Helper: calculate dependent records count for an account
 function getAccountDependencies(account) {
-  if (!account) return { orders: 0, settlements: 0, uploads: 0, total: 0 };
+  if (!account) return { orders: 0, settlements: 0, uploads: 0, stockMovements: 0, total: 0 };
 
   const id = account.id;
   const sellerId = account.sellerId || null;
@@ -32,11 +33,19 @@ function getAccountDependencies(account) {
     } catch (e) {}
   }
 
+  // 4. Check Stock Movements (Stock Out / Stock Return allocations)
+  const stockMovements = db.count(TABLES.STOCK_MOVEMENTS, m =>
+    m.targetAccountId === id ||
+    m.accountId === id ||
+    (sellerId && (m.targetAccountId === sellerId || m.accountId === sellerId))
+  );
+
   return {
     orders,
     settlements,
     uploads,
-    total: orders + settlements + uploads
+    stockMovements,
+    total: orders + settlements + uploads + stockMovements
   };
 }
 
@@ -166,6 +175,8 @@ router.post('/', requireAuth, requireRole(['Admin', 'Accounts']), async (req, re
       isCustom: true,
       isDemo: false
     });
+
+    AccountRegistry.unmarkRemoved(db, mkt, cleanAccountName);
 
     logAudit(req.user.id, 'ACCOUNT_CREATED', 'MARKETPLACE_ACCOUNT', newAccount.id, {
       marketplace: mkt,
@@ -359,7 +370,8 @@ router.post('/:id/activate', requireAuth, requireRole(['Admin', 'Accounts']), as
 router.delete('/:id', requireAuth, requireRole(['Admin', 'Accounts']), async (req, res) => {
   try {
     const { id } = req.params;
-    const account = db.findById(TABLES.MARKETPLACE_ACCOUNTS, id);
+    const account = db.findById(TABLES.MARKETPLACE_ACCOUNTS, id) ||
+                    db.findOne(TABLES.MARKETPLACE_ACCOUNTS, a => a.sellerId === id);
     if (!account) {
       return res.status(404).json({ success: false, error: 'Account not found.' });
     }
@@ -369,7 +381,7 @@ router.delete('/:id', requireAuth, requireRole(['Admin', 'Accounts']), async (re
     if (deps.total > 0) {
       return res.status(400).json({
         success: false,
-        error: `Cannot permanently delete account '${account.accountName}' because it has historical financial data (${deps.orders} orders, ${deps.settlements} settlements, ${deps.uploads} report uploads). Please deactivate the account instead to preserve financial history.`,
+        error: `Cannot permanently delete account '${account.accountName}' because it has historical records (${deps.orders} orders, ${deps.settlements} settlements, ${deps.uploads} report uploads, ${deps.stockMovements} stock movements). Please deactivate the account instead to preserve financial and stock history.`,
         hasHistoricalData: true,
         canDeactivate: true,
         dependencies: deps
@@ -378,6 +390,7 @@ router.delete('/:id', requireAuth, requireRole(['Admin', 'Accounts']), async (re
 
     // Safe to delete because no dependent records exist
     db.delete(TABLES.MARKETPLACE_ACCOUNTS, account.id);
+    AccountRegistry.markRemoved(db, account.id);
 
     logAudit(req.user.id, 'ACCOUNT_DELETED', 'MARKETPLACE_ACCOUNT', account.id, {
       accountName: account.accountName,

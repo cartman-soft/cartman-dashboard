@@ -172,12 +172,12 @@ const API = {
       return API.request(`/api/accounts${q ? '?' + q : ''}`);
     },
     create: (data) => API.request('/api/accounts', { method: 'POST', body: JSON.stringify(data) }),
-    update: (id, data) => API.request(`/api/accounts/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
-    getDependencies: (id) => API.request(`/api/accounts/${id}/dependencies`),
-    deactivate: (id, reason = '') => API.request(`/api/accounts/${id}/deactivate`, { method: 'POST', body: JSON.stringify({ reason }) }),
-    activate: (id) => API.request(`/api/accounts/${id}/activate`, { method: 'POST' }),
-    remove: (id) => API.request(`/api/accounts/${id}`, { method: 'DELETE' }),
-    sync: (id) => API.request(`/api/accounts/${id}/sync`, { method: 'POST' })
+    update: (id, data) => API.request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(data) }),
+    getDependencies: (id) => API.request(`/api/accounts/${encodeURIComponent(id)}/dependencies`),
+    deactivate: (id, reason = '') => API.request(`/api/accounts/${encodeURIComponent(id)}/deactivate`, { method: 'POST', body: JSON.stringify({ reason }) }),
+    activate: (id) => API.request(`/api/accounts/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
+    remove: (id) => API.request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    sync: (id) => API.request(`/api/accounts/${encodeURIComponent(id)}/sync`, { method: 'POST' })
   },
 
   // Orders

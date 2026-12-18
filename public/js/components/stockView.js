@@ -280,6 +280,9 @@ const StockView = {
     } else if (this.activeTab === 'list') {
       await this.renderStockListTab(tabContainer);
     } else if (this.activeTab === 'in_out') {
+      if (!this.cachedAccounts) {
+        await this.loadActiveAccounts(true);
+      }
       this.renderStockInOutTab(tabContainer);
     } else if (this.activeTab === 'account_report') {
       await this.renderAccountReportTab(tabContainer);

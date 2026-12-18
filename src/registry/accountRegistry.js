@@ -181,12 +181,63 @@ class AccountRegistry {
   }
 
   /**
+   * Reads persisted removed registry account IDs from SETTINGS table.
+   */
+  static getRemovedIds(db) {
+    try {
+      const setting = db.findOne(TABLES.SETTINGS, s => s.key === 'removed_registry_accounts');
+      if (setting && setting.value) {
+        const list = JSON.parse(setting.value);
+        if (Array.isArray(list)) return new Set(list);
+      }
+    } catch (e) {}
+    return new Set();
+  }
+
+  /**
+   * Marks a registry account ID as explicitly removed so syncRegistryToDb does not recreate it.
+   */
+  static markRemoved(db, id) {
+    if (!id) return;
+    const isRegistryAccount = REGISTERED_ACCOUNTS.some(a => a.id === id);
+    if (!isRegistryAccount) return;
+
+    const current = Array.from(this.getRemovedIds(db));
+    if (!current.includes(id)) {
+      current.push(id);
+      const existing = db.findOne(TABLES.SETTINGS, s => s.key === 'removed_registry_accounts');
+      if (existing) {
+        db.update(TABLES.SETTINGS, existing.id, { value: JSON.stringify(current) });
+      } else {
+        db.insert(TABLES.SETTINGS, { key: 'removed_registry_accounts', value: JSON.stringify(current) });
+      }
+    }
+  }
+
+  /**
+   * Unmarks a removed registry account ID (e.g. if recreated manually later).
+   */
+  static unmarkRemoved(db, marketplace, accountName) {
+    const match = this.findAccount(marketplace, accountName);
+    if (!match) return;
+    const current = Array.from(this.getRemovedIds(db));
+    const filtered = current.filter(id => id !== match.id);
+    if (filtered.length !== current.length) {
+      const existing = db.findOne(TABLES.SETTINGS, s => s.key === 'removed_registry_accounts');
+      if (existing) {
+        db.update(TABLES.SETTINGS, existing.id, { value: JSON.stringify(filtered) });
+      }
+    }
+  }
+
+  /**
    * Synchronizes the 14 registered accounts to the database table TABLES.MARKETPLACE_ACCOUNTS.
-   * Ensures that exactly these 14 platform-account entries exist in the database.
+   * Preserves custom accounts and respects explicitly removed registry accounts.
    */
   static syncRegistryToDb(db) {
     const validIds = new Set(REGISTERED_ACCOUNTS.map(a => a.id));
     const validPairs = new Set(REGISTERED_ACCOUNTS.map(a => `${a.marketplace.toLowerCase()}::${a.accountName.toLowerCase()}`));
+    const removedIds = this.getRemovedIds(db);
 
     // 1. Remove obsolete temporary accounts that are not in the 14-account registry
     const existing = db.find(TABLES.MARKETPLACE_ACCOUNTS);
@@ -198,7 +249,7 @@ class AccountRegistry {
       }
     }
 
-    // 2. Ensure all 14 registry accounts are inserted or kept up to date
+    // 2. Ensure all active/non-removed registry accounts are inserted or kept up to date
     for (const reg of REGISTERED_ACCOUNTS) {
       const existingRecord = db.findOne(
         TABLES.MARKETPLACE_ACCOUNTS,
@@ -216,7 +267,7 @@ class AccountRegistry {
           deactivatedAt: existingRecord.deactivatedAt || null,
           isDemo: false
         });
-      } else {
+      } else if (!removedIds.has(reg.id)) {
         db.insert(TABLES.MARKETPLACE_ACCOUNTS, {
           id: reg.id,
           marketplace: reg.marketplace,

@@ -25,9 +25,21 @@ function invalidateAccountsCache() {
 
 const AccountsView = {
   currentFilter: 'active', // 'active' | 'inactive' | 'all'
+  activePlatformKey: null,
   allAccountsData: [],
 
+  refreshCurrentView() {
+    const viewContainer = document.getElementById('viewContainer');
+    if (!viewContainer) return;
+    if (this.activePlatformKey) {
+      this.renderPlatformAccounts(viewContainer, this.activePlatformKey);
+    } else {
+      this.render(viewContainer);
+    }
+  },
+
   async render(container) {
+    this.activePlatformKey = null;
     container.innerHTML = `
       <div style="text-align: center; padding: 40px; color: var(--text-muted);">
         <div style="font-size: 24px; animation: spin 1s infinite linear; margin-bottom: 8px;">🔄</div>
@@ -277,69 +289,39 @@ const AccountsView = {
       });
     }
 
-    // 3. Edit Account Action
-    container.querySelectorAll('.btn-action-edit').forEach(btn => {
-      btn.addEventListener('click', (e) => {
+    // 3. Delegated Row / Card Action Handlers (Edit, Deactivate, Reactivate, Remove)
+    if (!container._accountsActionsBound) {
+      container._accountsActionsBound = true;
+      container.addEventListener('click', (e) => {
+        const actionBtn = e.target.closest('.btn-account-action');
+        if (!actionBtn) return;
+
         e.stopPropagation();
+        const id = actionBtn.getAttribute('data-id');
+        if (!id) return;
+
         if (window.isDemoMode) {
-          API.toast('Disabled in Public Demo: Account edits are locked in demo mode.', 'error');
+          API.toast('Disabled in Public Demo: Account modifications and removals are locked in demo mode.', 'error');
           return;
         }
-        const id = btn.getAttribute('data-id');
-        const acc = this.allAccountsData.find(a => (a.accountId || a.id) === id);
-        if (acc) {
+
+        const acc = this.allAccountsData.find(a => a.id === id || a.accountId === id);
+        if (!acc) {
+          API.toast('Unable to locate the selected marketplace account. Please refresh the list.', 'error');
+          return;
+        }
+
+        if (actionBtn.classList.contains('btn-action-edit')) {
           this.showEditAccountModal(acc);
-        }
-      });
-    });
-
-    // 4. Deactivate Account Action
-    container.querySelectorAll('.btn-action-deactivate').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (window.isDemoMode) {
-          API.toast('Disabled in Public Demo: Account deactivation is locked in demo mode.', 'error');
-          return;
-        }
-        const id = btn.getAttribute('data-id');
-        const acc = this.allAccountsData.find(a => (a.accountId || a.id) === id);
-        if (acc) {
+        } else if (actionBtn.classList.contains('btn-action-deactivate')) {
           this.showDeactivateModal(acc);
-        }
-      });
-    });
-
-    // 5. Reactivate Account Action
-    container.querySelectorAll('.btn-action-reactivate').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (window.isDemoMode) {
-          API.toast('Disabled in Public Demo: Account reactivation is locked in demo mode.', 'error');
-          return;
-        }
-        const id = btn.getAttribute('data-id');
-        const acc = this.allAccountsData.find(a => (a.accountId || a.id) === id);
-        if (acc) {
+        } else if (actionBtn.classList.contains('btn-action-reactivate')) {
           this.showReactivateModal(acc);
-        }
-      });
-    });
-
-    // 6. Remove Account Action (Checks historical records first)
-    container.querySelectorAll('.btn-action-remove').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (window.isDemoMode) {
-          API.toast('Disabled in Public Demo: Account removal is locked in demo mode.', 'error');
-          return;
-        }
-        const id = btn.getAttribute('data-id');
-        const acc = this.allAccountsData.find(a => (a.accountId || a.id) === id);
-        if (acc) {
+        } else if (actionBtn.classList.contains('btn-action-remove')) {
           this.showRemoveModal(acc);
         }
       });
-    });
+    }
   },
 
   // Modal: Add Account
@@ -572,7 +554,7 @@ const AccountsView = {
         API.toast(res.message || 'Account updated successfully!', 'success');
         closeModal();
         invalidateAccountsCache();
-        AccountsView.render(document.getElementById('viewContainer'));
+        AccountsView.refreshCurrentView();
       } catch (err) {
         errorBox.textContent = err.message || 'Failed to update account.';
         errorBox.style.display = 'block';
@@ -649,7 +631,7 @@ const AccountsView = {
         API.toast(res.message || `Account '${account.accountName}' deactivated. Historical records preserved.`, 'success');
         closeModal();
         invalidateAccountsCache();
-        AccountsView.render(document.getElementById('viewContainer'));
+        AccountsView.refreshCurrentView();
       } catch (err) {
         errorBox.textContent = err.message || 'Failed to deactivate account.';
         errorBox.style.display = 'block';
@@ -721,7 +703,7 @@ const AccountsView = {
         API.toast(res.message || `Account '${account.accountName}' reactivated successfully!`, 'success');
         closeModal();
         invalidateAccountsCache();
-        AccountsView.render(document.getElementById('viewContainer'));
+        AccountsView.refreshCurrentView();
       } catch (err) {
         errorBox.textContent = err.message || 'Failed to reactivate account.';
         errorBox.style.display = 'block';
@@ -758,16 +740,17 @@ const AccountsView = {
 
     try {
       const depRes = await API.accounts.getDependencies(accId);
-      const deps = (depRes && depRes.dependencies) || { orders: 0, settlements: 0, uploads: 0, total: 0 };
+      const deps = (depRes && depRes.dependencies) || { orders: 0, settlements: 0, uploads: 0, stockMovements: 0, total: 0 };
       const hasHistory = deps.total > 0;
+      const mktLabel = escapeHtml((account.marketplace || '').toUpperCase());
 
       if (hasHistory) {
-        // CASE A: Historical data exists -> Permanent Removal BLOCKED, offer deactivation
+        // CASE A: Historical data exists -> Permanent Removal BLOCKED, confirm safe deactivation directly
         card.innerHTML = `
           <div class="modal-header">
             <div>
-              <div class="modal-title" style="font-size: 17px; font-weight: 800; color: #b91c1c;">Removal Blocked: Historical Records Exist</div>
-              <div style="font-size: 12.5px; color: #64748b; margin-top: 2px;">Financial history must be preserved for compliance and reconciliation.</div>
+              <div class="modal-title" style="font-size: 17px; font-weight: 800; color: #b91c1c;">Safe Account Removal — Historical Records Found</div>
+              <div style="font-size: 12.5px; color: #64748b; margin-top: 2px;">Financial &amp; stock history must be preserved for compliance and reconciliation.</div>
             </div>
             <button class="btn-close-modal" id="btnCloseRemoveModal" aria-label="Close modal">✕</button>
           </div>
@@ -775,40 +758,45 @@ const AccountsView = {
           <div class="modal-body">
             <div style="background: #fef2f2; border: 1.5px solid #fecaca; border-radius: 8px; padding: 16px; margin-bottom: 16px; color: #991b1b; font-size: 13px; line-height: 1.5;">
               <div style="font-weight: 800; font-size: 15px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px;">
-                <span style="font-size: 20px;">🛡️</span> Permanent Deletion Is Disabled
+                <span style="font-size: 20px;">🛡️</span> Permanent Deletion Disabled
               </div>
               <div>
-                Account <strong>${escapeHtml(account.accountName)}</strong> (${escapeHtml(account.marketplace).toUpperCase()}) cannot be permanently deleted because it has associated historical financial records in Cartman:
+                Account <strong>${escapeHtml(account.accountName)}</strong> (<strong>${mktLabel}</strong>) has linked historical records in Cartman:
               </div>
 
               <div style="background: #ffffff; border: 1px solid #fee2e2; border-radius: 6px; padding: 12px 16px; margin: 12px 0; font-size: 13px; color: #1e293b;">
                 <div style="display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
                   <span>📦 Associated Orders:</span>
-                  <strong>${deps.orders}</strong>
+                  <strong>${deps.orders || 0}</strong>
                 </div>
                 <div style="display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
                   <span>💳 Settlement Statements:</span>
-                  <strong>${deps.settlements}</strong>
+                  <strong>${deps.settlements || 0}</strong>
+                </div>
+                <div style="display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #f1f5f9;">
+                  <span>📄 Uploaded Sales Reports:</span>
+                  <strong>${deps.uploads || 0}</strong>
                 </div>
                 <div style="display: flex; justify-content: space-between; padding: 4px 0;">
-                  <span>📄 Uploaded Sales Reports:</span>
-                  <strong>${deps.uploads}</strong>
+                  <span>🏭 Stock Ledger Movements (Out / Returns):</span>
+                  <strong>${deps.stockMovements || 0}</strong>
                 </div>
               </div>
 
               <div>
-                Permanently deleting this account would break historical financial reconciliations, create orphaned transactions, and compromise statutory tax audits.
+                Permanently deleting this account would break historical financial reconciliations and Account-wise Stock Reports.
               </div>
 
               <div style="margin-top: 12px; font-weight: 600; color: #7f1d1d; background: #fff1f2; padding: 8px 12px; border-radius: 6px;">
-                💡 <strong>Recommended Action:</strong> Deactivate this account instead. It will be hidden from new upload selectors while keeping all historical financial reports intact.
+                💡 <strong>Safe Action:</strong> Deactivate this account instead. It will be removed from active selectors (including <em>Stock Out → Send To</em> and report uploads) while preserving all past orders and stock movements.
               </div>
             </div>
+            <div id="removeAccountErrorBox" style="display: none; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 16px;"></div>
           </div>
 
           <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px; border-top: 1px solid #f1f5f9;">
             <button type="button" class="btn-secondary" id="btnCancelRemoveModal" style="padding: 9px 16px; border: 1px solid #cbd5e1; background: #fff; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;">
-              Close
+              Cancel
             </button>
             <button type="button" class="btn-primary" id="btnDeactivateInstead" style="padding: 9px 20px; background: #d97706; color: #fff; border: none; border-radius: 8px; font-size: 13px; font-weight: 700; cursor: pointer;">
               ⏸️ Deactivate Account Instead
@@ -818,9 +806,31 @@ const AccountsView = {
 
         card.querySelector('#btnCloseRemoveModal').onclick = closeModal;
         card.querySelector('#btnCancelRemoveModal').onclick = closeModal;
-        card.querySelector('#btnDeactivateInstead').onclick = () => {
-          closeModal();
-          this.showDeactivateModal(account);
+
+        const errorBox = card.querySelector('#removeAccountErrorBox');
+        const deactivateBtn = card.querySelector('#btnDeactivateInstead');
+        let isSubmitting = false;
+
+        deactivateBtn.onclick = async () => {
+          if (isSubmitting) return;
+          isSubmitting = true;
+          errorBox.style.display = 'none';
+          deactivateBtn.textContent = '⏳ Deactivating...';
+          deactivateBtn.disabled = true;
+
+          try {
+            const res = await API.accounts.deactivate(accId, 'Safe removal requested while preserving historical records');
+            API.toast(res.message || `Account '${account.accountName}' deactivated safely. Historical records preserved.`, 'success');
+            closeModal();
+            invalidateAccountsCache();
+            AccountsView.refreshCurrentView();
+          } catch (err) {
+            isSubmitting = false;
+            errorBox.textContent = err.message || 'Failed to deactivate account.';
+            errorBox.style.display = 'block';
+            deactivateBtn.textContent = '⏸️ Deactivate Account Instead';
+            deactivateBtn.disabled = false;
+          }
         };
       } else {
         // CASE B: 0 dependencies -> Safe to permanently remove
@@ -839,11 +849,11 @@ const AccountsView = {
                 <span style="font-size: 20px;">🗑️</span> Confirm Permanent Deletion
               </div>
               <div>
-                Are you sure you want to permanently remove seller account <strong>${escapeHtml(account.accountName)}</strong> (${escapeHtml(account.marketplace).toUpperCase()})?
+                Are you sure you want to permanently remove seller account <strong>${escapeHtml(account.accountName)}</strong> (<strong>${mktLabel}</strong>)?
               </div>
 
               <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; padding: 10px 14px; margin: 12px 0; color: #166534; font-size: 12.5px;">
-                ✅ <strong>Safe Removal Verified:</strong> This account has 0 orders, 0 settlements, and 0 report uploads. Removing it will not impact any financial calculations.
+                ✅ <strong>Safe Removal Verified:</strong> This account has 0 orders, 0 settlements, 0 report uploads, and 0 stock movements. Removing it will not affect any financial or stock history.
               </div>
 
               <div style="font-size: 12px; color: #b91c1c; margin-top: 6px;">
@@ -868,8 +878,12 @@ const AccountsView = {
 
         const errorBox = card.querySelector('#removeAccountErrorBox');
         const submitBtn = card.querySelector('#btnConfirmDeleteAccount');
+        let isSubmitting = false;
 
         submitBtn.onclick = async () => {
+          if (isSubmitting) return;
+          isSubmitting = true;
+          errorBox.style.display = 'none';
           submitBtn.textContent = '⏳ Removing...';
           submitBtn.disabled = true;
 
@@ -878,8 +892,9 @@ const AccountsView = {
             API.toast(res.message || `Account '${account.accountName}' permanently removed.`, 'success');
             closeModal();
             invalidateAccountsCache();
-            AccountsView.render(document.getElementById('viewContainer'));
+            AccountsView.refreshCurrentView();
           } catch (err) {
+            isSubmitting = false;
             errorBox.textContent = err.message || 'Failed to remove account.';
             errorBox.style.display = 'block';
             submitBtn.textContent = 'Permanently Remove Account';
@@ -908,6 +923,7 @@ const AccountsView = {
   // Platform Accounts Cards View (Amazon, Flipkart, Meesho, Blinkit)
   async renderPlatformAccounts(container, platformKey = 'amazon') {
     const key = (platformKey || 'amazon').toLowerCase();
+    this.activePlatformKey = key;
     const platformDefs = {
       amazon: {
         name: 'Amazon',
