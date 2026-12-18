@@ -12,7 +12,10 @@ const TABLES = {
   BANK_TRANSACTIONS: 'bank_transactions',
   SYNC_LOGS: 'sync_logs',
   AUDIT_LOGS: 'audit_logs',
-  SETTINGS: 'settings'
+  SETTINGS: 'settings',
+  PRODUCTS: 'products',
+  STOCK_MOVEMENTS: 'stock_movements',
+  STOCK_EXCEPTIONS: 'stock_exceptions'
 };
 
 const SCHEMAS = {
@@ -141,6 +144,76 @@ const SCHEMAS = {
     unique: ['key'],
     defaults: {
       updatedAt: () => new Date().toISOString()
+    }
+  },
+
+  [TABLES.PRODUCTS]: {
+    required: ['name', 'sku'],
+    unique: ['sku'],
+    defaults: {
+      asin: '',
+      imageUrl: '',
+      openingStock: 0,
+      currentStock: 0,
+      reservedStock: 0,
+      damagedStock: 0,
+      minStockLevel: 10,
+      costPerUnit: 0,
+      packagingCost: 0,
+      otherCost: 0,
+      category: 'Electronics',
+      status: 'active',
+      isDemo: false,
+      createdAt: () => new Date().toISOString(),
+      updatedAt: () => new Date().toISOString()
+    }
+  },
+
+  [TABLES.STOCK_MOVEMENTS]: {
+    required: ['productId', 'sku', 'type', 'quantity'],
+    unique: ['movementKey'],
+    defaults: {
+      productName: '',
+      quantityIn: 0,
+      quantityOut: 0,
+      previousStock: 0,
+      newStock: 0,
+      previousDamaged: 0,
+      newDamaged: 0,
+      source: 'manual', // 'manual' | 'Amazon Order' | 'Amazon Return' | 'Adjustment'
+      referenceId: '',
+      supplier: '',
+      unitCost: 0,
+      reason: '',
+      notes: '',
+      targetMarketplace: '',
+      targetAccountId: '',
+      targetAccountName: '',
+      marketplace: '',
+      accountId: '',
+      accountName: '',
+      movementKey: () => `SM_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      isAuthorizedAdjustment: false,
+      createdAt: () => new Date().toISOString()
+    }
+  },
+
+  [TABLES.STOCK_EXCEPTIONS]: {
+    required: ['source', 'referenceId', 'rawSku'],
+    unique: ['exceptionKey'],
+    defaults: {
+      source: 'amazon_order', // 'amazon_order' | 'amazon_return'
+      rawAsin: '',
+      rawTitle: '',
+      quantity: 1,
+      reason: 'unmatched_sku', // 'unmatched_sku' | 'unclear_disposition' | 'missing_sku'
+      disposition: '',
+      status: 'pending', // 'pending' | 'resolved' | 'ignored'
+      resolvedProductId: null,
+      notes: '',
+      exceptionKey: () => `EX_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      createdAt: () => new Date().toISOString(),
+      resolvedAt: null
     }
   }
 };

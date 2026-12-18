@@ -8,21 +8,29 @@ class CartmanApp {
     this.sidebar = document.getElementById('appSidebar');
     this.mobileMenuBtn = document.getElementById('mobileMenuBtn');
     this.pageTitle = document.getElementById('pageTitle');
-    this.demoCheckbox = document.getElementById('demoToggleCheckbox');
-    this.demoLabel = document.getElementById('demoLabel');
-    this.dateContainer = document.getElementById('dateInputsContainer');
   }
 
   async init() {
     console.log('[App] Initializing Cartman Dashboard...');
     this.bindGlobalEvents();
-    this.renderDateFilterControls();
 
     // Check authentication before loading private views
     const isAuthenticated = await this.ensureAuthenticated();
     if (isAuthenticated) {
-      this.routeView(window.AppState.get('activeView') || 'dashboard');
+      this.routeView('dashboard');
     }
+  }
+
+  navigate(viewName) {
+    if (window.AppState) {
+      window.AppState.setActiveView(viewName);
+    }
+    this.routeView(viewName);
+  }
+
+  refreshView() {
+    const current = (window.AppState && window.AppState.get('activeView')) || 'dashboard';
+    this.routeView(current);
   }
 
   async ensureAuthenticated() {
@@ -83,76 +91,25 @@ class CartmanApp {
   }
 
   bindGlobalEvents() {
-    // Navigation Tabs
+    // Sidebar Navigation Click
     document.querySelectorAll('.nav-item').forEach(item => {
-      item.addEventListener('click', (e) => {
+      item.onclick = (e) => {
         e.preventDefault();
         const view = item.getAttribute('data-view');
-        this.routeView(view);
-        if (window.innerWidth <= 900) {
-          this.sidebar.classList.remove('open');
+        if (view) {
+          this.navigate(view);
+          if (this.sidebar && window.innerWidth <= 900) {
+            this.sidebar.classList.remove('open');
+          }
         }
-      });
-    });
-
-    // Mobile Menu Toggle
-    if (this.mobileMenuBtn) {
-      this.mobileMenuBtn.onclick = () => this.sidebar.classList.toggle('open');
-    }
-
-    // Demo Data Toggle Switch
-    if (this.demoCheckbox) {
-      this.demoCheckbox.checked = window.AppState.get('includeDemo');
-      this.demoCheckbox.onchange = () => {
-        const isChecked = this.demoCheckbox.checked;
-        window.AppState.setIncludeDemo(isChecked);
-        if (this.demoLabel) {
-          this.demoLabel.textContent = isChecked ? 'DEMO DATA' : 'LIVE DATA';
-          this.demoLabel.style.color = isChecked ? '#fbbf24' : '#34d399';
-        }
-      };
-    }
-
-    // Period buttons (Daily, Monthly, Custom)
-    document.querySelectorAll('.btn-period').forEach(btn => {
-      btn.onclick = () => {
-        document.querySelectorAll('.btn-period').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        const period = btn.getAttribute('data-period');
-        window.AppState.setDateFilter({ period });
-        this.renderDateFilterControls();
       };
     });
 
-    // Refresh Button
-    const btnRefresh = document.getElementById('btnRefresh');
-    if (btnRefresh) {
-      btnRefresh.onclick = () => {
-        this.routeView(window.AppState.get('activeView'));
-        API.toast('Data refreshed.', 'info');
-      };
-    }
-
-    // Sync Now Button
-    const btnSyncNow = document.getElementById('btnSyncNow');
-    if (btnSyncNow) {
-      btnSyncNow.onclick = async () => {
-        if (window.isDemoMode) {
-          API.toast('Disabled in Public Demo: File uploads, imports, account edits, and data-changing actions are locked in demo mode.', 'error');
-          return;
-        }
-        btnSyncNow.textContent = '⏳ Syncing...';
-        btnSyncNow.disabled = true;
-        try {
-          await API.integrations.syncAll();
-          API.toast('Marketplace sync finished successfully!', 'success');
-          this.routeView(window.AppState.get('activeView'));
-        } catch (e) {
-          API.toast(e.message, 'error');
-        } finally {
-          btnSyncNow.textContent = '⚡ Sync Now';
-          btnSyncNow.disabled = false;
-        }
+    // Mobile Hamburger Button
+    const mobileBtn = document.getElementById('mobileMenuBtn');
+    if (mobileBtn && this.sidebar) {
+      mobileBtn.onclick = () => {
+        this.sidebar.classList.toggle('open');
       };
     }
 
@@ -169,66 +126,9 @@ class CartmanApp {
         window.AppState.setUser(null);
         this.updateUserUI(null);
         API.toast('You have been signed out.', 'info');
-        this.routeView(window.AppState.get('activeView') || 'dashboard');
+        this.routeView('dashboard');
         this.showLoginModal();
       };
-    }
-
-    // State Change Subscriptions
-    window.AppState.subscribe('filterChange', () => {
-      this.routeView(window.AppState.get('activeView'));
-    });
-
-    window.AppState.subscribe('activeView', (view) => {
-      this.routeView(view);
-    });
-
-    // Real-time Firestore Live Event Subscriptions
-    ['orders', 'settlements', 'accounts', 'bank_transactions'].forEach(col => {
-      window.AppState.subscribe(`firestore_${col}_updated`, () => {
-        const active = window.AppState.get('activeView');
-        if (['dashboard', 'orders', 'accounts', 'reconciliation'].includes(active)) {
-          this.routeView(active);
-          API.toast(`Live update received from Firebase Cloud Firestore for ${col}!`, 'info');
-        }
-      });
-    });
-  }
-
-  renderDateFilterControls() {
-    if (!this.dateContainer) return;
-    const filter = window.AppState.get('dateFilter');
-
-    if (filter.period === 'daily') {
-      this.dateContainer.innerHTML = `
-        <span style="font-size: 12px; color: var(--text-dim);">Date:</span>
-        <input type="date" class="date-input" id="filterDailyInput" value="${filter.date}">
-      `;
-      const inp = this.dateContainer.querySelector('#filterDailyInput');
-      inp.onchange = () => window.AppState.setDateFilter({ date: inp.value });
-    } else if (filter.period === 'monthly') {
-      this.dateContainer.innerHTML = `
-        <span style="font-size: 12px; color: var(--text-dim);">Month:</span>
-        <input type="month" class="date-input" id="filterMonthlyInput" value="${filter.month}">
-      `;
-      const inp = this.dateContainer.querySelector('#filterMonthlyInput');
-      inp.onchange = () => window.AppState.setDateFilter({ month: inp.value });
-    } else if (filter.period === 'custom') {
-      this.dateContainer.innerHTML = `
-        <span style="font-size: 12px; color: var(--text-dim);">From:</span>
-        <input type="date" class="date-input" id="filterStartInput" value="${filter.startDate}">
-        <span style="font-size: 12px; color: var(--text-dim);">To:</span>
-        <input type="date" class="date-input" id="filterEndInput" value="${filter.endDate}">
-      `;
-      const startInp = this.dateContainer.querySelector('#filterStartInput');
-      const endInp = this.dateContainer.querySelector('#filterEndInput');
-      const updateCustom = () => {
-        if (startInp.value && endInp.value) {
-          window.AppState.setDateFilter({ startDate: startInp.value, endDate: endInp.value });
-        }
-      };
-      startInp.onchange = updateCustom;
-      endInp.onchange = updateCustom;
     }
   }
 
@@ -257,40 +157,26 @@ class CartmanApp {
       return;
     }
 
+    const activeView = viewName || 'dashboard';
+
     const titles = {
-      dashboard: 'Company Overview Dashboard',
-      'sales-upload': 'Sales Report Upload & Verification',
-      accounts: 'Marketplace Seller Accounts',
-      orders: 'Order Summary & Status Mapping',
-      reconciliation: 'Payment & Settlement Reconciliation',
-      'bank-import': 'Bank Statement Imports',
-      reports: 'Financial Reports & Exports',
-      users: 'Users & Permissions',
-      integrations: 'Integrations & Scheduled Sync',
-      settings: 'Settings & Audit Trail'
+      dashboard: 'Dashboard Overview',
+      accounts: 'Connected Marketplace Accounts',
+      uploads: 'Uploads Center & Verification',
+      downloads: 'Reports & Downloads',
+      stock: 'Stock Management',
+      'scan-returns': 'Scan Returns & Inward Verification',
+      support: 'Support & Help Center',
+      settings: 'Settings & Governance'
     };
 
-    if (viewName && viewName.startsWith('accounts-')) {
-      const pKey = viewName.replace('accounts-', '');
-      const pNames = { amazon: 'Amazon', flipkart: 'Flipkart', meesho: 'Meesho', blinkit: 'Blinkit' };
-      const platformName = pNames[pKey.toLowerCase()] || (pKey.charAt(0).toUpperCase() + pKey.slice(1));
-      if (this.pageTitle) {
-        this.pageTitle.textContent = `${platformName} Accounts`;
-      }
-      document.querySelectorAll('.nav-item').forEach(item => {
-        item.classList.remove('active');
-      });
-      AccountsView.renderPlatformAccounts(this.container, pKey);
-      return;
-    }
-
     if (this.pageTitle) {
-      this.pageTitle.textContent = titles[viewName] || 'Cartman Dashboard';
+      this.pageTitle.textContent = titles[activeView] || 'Cartman Dashboard';
     }
 
     // Update active nav class
     document.querySelectorAll('.nav-item').forEach(item => {
-      if (item.getAttribute('data-view') === viewName) {
+      if (item.getAttribute('data-view') === activeView) {
         item.classList.add('active');
       } else {
         item.classList.remove('active');
@@ -298,30 +184,58 @@ class CartmanApp {
     });
 
     // Render corresponding view component
-    if (viewName === 'dashboard') {
+    if (activeView === 'dashboard') {
       DashboardView.render(this.container);
-    } else if (viewName === 'sales-upload') {
+    } else if (activeView === 'accounts') {
+      AccountsView.render(this.container);
+    } else if (activeView === 'uploads') {
       SalesReportUploadView.render(this.container);
-    } else if (viewName === 'accounts') {
-      const selectedPlatform = window.AppState ? window.AppState.get('selectedPlatform') : null;
-      if (selectedPlatform) {
-        AccountsView.renderPlatformAccounts(this.container, selectedPlatform);
-      } else {
-        AccountsView.render(this.container);
-      }
-    } else if (viewName === 'orders') {
-      OrdersView.render(this.container);
-    } else if (viewName === 'reconciliation') {
-      ReconciliationView.render(this.container);
-    } else if (viewName === 'bank-import') {
-      BankImportView.render(this.container);
-    } else if (viewName === 'reports') {
+    } else if (activeView === 'downloads') {
       ReportsView.render(this.container);
-    } else if (viewName === 'users') {
-      UsersView.render(this.container);
-    } else if (viewName === 'integrations') {
-      IntegrationsView.render(this.container);
-    } else if (viewName === 'settings') {
+    } else if (activeView === 'stock') {
+      if (typeof StockView !== 'undefined' && StockView.render) {
+        StockView.render(this.container);
+      } else {
+        this.container.innerHTML = `
+          <div class="dashboard-page-container">
+            <div class="filter-card" style="text-align: center; padding: 60px 24px;">
+              <div style="font-size: 48px; margin-bottom: 16px;">📦</div>
+              <h2 style="font-size: 20px; font-weight: 700; color: #0f172a; margin-bottom: 8px;">Stock Management</h2>
+              <p style="font-size: 14px; color: #64748b; max-width: 480px; margin: 0 auto 24px auto; line-height: 1.5;">
+                Stock management features will be available here.
+              </p>
+              <button class="btn-primary" onclick="window.CartmanInstance.navigate('dashboard')" style="display: inline-flex; align-items: center; gap: 6px; padding: 8px 18px; font-size: 13px; font-weight: 600;">← Back to Dashboard</button>
+            </div>
+          </div>
+        `;
+      }
+    } else if (activeView === 'scan-returns') {
+      this.container.innerHTML = `
+        <div class="dashboard-page-container">
+          <div class="filter-card" style="text-align: center; padding: 60px 24px;">
+            <div style="font-size: 40px; margin-bottom: 12px;">🔍</div>
+            <h2 style="font-size: 18px; font-weight: 700; color: #0f172a; margin-bottom: 8px;">Scan Returns & Inward Verification</h2>
+            <p style="font-size: 13.5px; color: #64748b; max-width: 480px; margin: 0 auto 20px auto;">
+              Barcode & AWB return inward scanner module will be configured in Stage 2 after dashboard layout approval.
+            </p>
+            <button class="btn-primary" onclick="window.CartmanInstance.navigate('dashboard')">← Back to Dashboard</button>
+          </div>
+        </div>
+      `;
+    } else if (activeView === 'support') {
+      this.container.innerHTML = `
+        <div class="dashboard-page-container">
+          <div class="filter-card" style="text-align: center; padding: 60px 24px;">
+            <div style="font-size: 40px; margin-bottom: 12px;">💬</div>
+            <h2 style="font-size: 18px; font-weight: 700; color: #0f172a; margin-bottom: 8px;">Support & Knowledge Center</h2>
+            <p style="font-size: 13.5px; color: #64748b; max-width: 480px; margin: 0 auto 20px auto;">
+              Formulas reference manual, payout timelines, and documentation will be configured in Stage 2 after dashboard layout approval.
+            </p>
+            <button class="btn-primary" onclick="window.CartmanInstance.navigate('dashboard')">← Back to Dashboard</button>
+          </div>
+        </div>
+      `;
+    } else if (activeView === 'settings') {
       SettingsView.render(this.container);
     } else {
       DashboardView.render(this.container);

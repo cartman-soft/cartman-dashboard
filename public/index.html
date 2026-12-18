@@ -1,38 +1,65 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CARTMAN — E-Commerce Sales & Payment Dashboard</title>
+  <title>Cartman — E-Commerce Sales & Payment Dashboard</title>
   <link rel="stylesheet" href="/css/styles.css">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛒</text></svg>">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛒</text></svg>">
 </head>
+
 <body>
   <div class="app-container">
-    <!-- Sidebar Navigation -->
+    <!-- Left Navigation Sidebar -->
     <aside class="sidebar" id="appSidebar">
       <div class="brand-section">
         <div class="brand-logo-badge">C</div>
         <div>
-          <div class="brand-title">CARTMAN</div>
-          <div class="brand-sub">Sales & Payments</div>
+          <div class="brand-title">Cartman</div>
+          <div class="brand-sub">E-Commerce Reconciliation</div>
         </div>
       </div>
 
       <nav class="nav-menu">
-        <a class="nav-item active" data-view="dashboard">
+        <a class="nav-item active" data-view="dashboard" id="nav-dashboard">
           <span class="nav-icon">📊</span>
           <span>Dashboard</span>
         </a>
-        <a class="nav-item" data-view="sales-upload">
+        <a class="nav-item" data-view="accounts" id="nav-accounts">
+          <span class="nav-icon">🏪</span>
+          <span>Accounts</span>
+        </a>
+        <a class="nav-item" data-view="uploads" id="nav-uploads">
           <span class="nav-icon">📤</span>
-          <span>Sales Upload</span>
+          <span>Uploads</span>
+        </a>
+        <a class="nav-item" data-view="downloads" id="nav-downloads">
+          <span class="nav-icon">📥</span>
+          <span>Downloads</span>
+        </a>
+        <a class="nav-item" data-view="stock" id="nav-stock">
+          <span class="nav-icon">📦</span>
+          <span>Stock</span>
+        </a>
+        <a class="nav-item" data-view="scan-returns" id="nav-scan-returns">
+          <span class="nav-icon">🔍</span>
+          <span>Scan Returns</span>
+        </a>
+        <a class="nav-item" data-view="support" id="nav-support">
+          <span class="nav-icon">💬</span>
+          <span>Support</span>
+        </a>
+        <a class="nav-item" data-view="settings" id="nav-settings">
+          <span class="nav-icon">⚙️</span>
+          <span>Settings</span>
         </a>
       </nav>
 
       <div class="sidebar-footer">
-        <div style="font-weight: 600; color: var(--text-main);">Cartman Dashboard</div>
-        <div style="font-size: 11px; margin-top: 2px; color: var(--text-muted);">Financial Analytics</div>
+        <div style="font-weight: 700; color: var(--text-main); letter-spacing: 0.5px;">CARTMAN</div>
+        <div style="font-size: 11px; margin-top: 2px; color: var(--text-muted);">Reconciliation Engine v1.0</div>
       </div>
     </aside>
 
@@ -41,45 +68,25 @@
       <!-- Top Sticky Header -->
       <header class="top-header">
         <div class="header-left">
-          <button class="mobile-menu-btn" id="mobileMenuBtn">☰</button>
-          <div class="page-title" id="pageTitle">Dashboard</div>
+          <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Toggle navigation menu">☰</button>
+          <div class="page-title" id="pageTitle">Dashboard Overview</div>
         </div>
 
         <div class="header-right">
           <!-- User Info & Role -->
           <div class="user-badge" id="userBadge">
-            <div class="user-avatar" id="userAvatar">A</div>
-            <span id="userName">Rajesh Sharma</span>
-            <span class="role-pill admin" id="userRole">Admin</span>
+            <div class="user-avatar" id="userAvatar">🔒</div>
+            <span id="userName">Not Signed In</span>
+            <span class="role-pill" id="userRole">Locked</span>
           </div>
 
           <button class="btn-logout" id="btnLogout" title="Sign out">Log Out</button>
         </div>
       </header>
 
-      <!-- Global Filter Toolbar -->
-      <div class="filter-toolbar">
-        <div class="filter-group">
-          <span style="font-size: 12px; font-weight: 600; color: var(--text-dim); text-transform: uppercase;">Period:</span>
-          <button class="btn-period" data-period="daily">Daily</button>
-          <button class="btn-period active" data-period="monthly">Monthly</button>
-          <button class="btn-period" data-period="custom">Custom Range</button>
-        </div>
-
-        <!-- Dynamic Date Controls -->
-        <div class="filter-group" id="dateInputsContainer">
-          <!-- Rendered dynamically by state: daily picker, month picker, or from-to -->
-        </div>
-
-        <div class="filter-group">
-          <button class="btn-secondary" id="btnRefresh" title="Refresh calculations">🔄 Refresh</button>
-          <button class="btn-primary" id="btnSyncNow" title="Trigger immediate marketplace sync">⚡ Sync Now</button>
-        </div>
-      </div>
-
       <!-- Main View Content Area -->
       <main class="view-content" id="viewContainer">
-        <!-- Views rendered dynamically by app router -->
+        <!-- Rendered dynamically by app orchestrator -->
       </main>
     </div>
   </div>
@@ -87,10 +94,10 @@
   <!-- Toast Notification Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <!-- Global Modal Container -->
+  <!-- Global Modal Container (Preserved 100% for OTP Login, Cost Sheet, and Popups) -->
   <div class="modal-overlay" id="appModal">
     <div class="modal-card" id="modalCard">
-      <!-- Injected dynamically -->
+      <!-- Injected dynamically by showLoginModal() or feature modals -->
     </div>
   </div>
 
@@ -106,14 +113,16 @@
   <script src="/js/firebaseService.js"></script>
   <script src="/js/components/dashboardView.js"></script>
   <script src="/js/components/salesReportUploadView.js"></script>
+  <script src="/js/components/reportsView.js"></script>
+  <script src="/js/components/stockView.js"></script>
+  <script src="/js/components/settingsView.js"></script>
   <script src="/js/components/accountsView.js"></script>
   <script src="/js/components/ordersView.js"></script>
   <script src="/js/components/reconciliationView.js"></script>
   <script src="/js/components/bankImportView.js"></script>
-  <script src="/js/components/reportsView.js"></script>
   <script src="/js/components/usersView.js"></script>
   <script src="/js/components/integrationsView.js"></script>
-  <script src="/js/components/settingsView.js"></script>
   <script src="/js/app.js"></script>
 </body>
+
 </html>

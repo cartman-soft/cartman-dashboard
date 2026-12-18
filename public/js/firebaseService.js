@@ -150,7 +150,7 @@ class FirebaseService {
 
   stopRealtimeListeners() {
     this.realtimeUnsubscribers.forEach(unsub => {
-      try { unsub(); } catch (e) {}
+      try { unsub(); } catch (e) { }
     });
     this.realtimeUnsubscribers = [];
   }
@@ -179,7 +179,7 @@ class FirebaseService {
 
     // Clear existing recaptcha if present
     if (this.recaptchaVerifier) {
-      try { this.recaptchaVerifier.clear(); } catch (e) {}
+      try { this.recaptchaVerifier.clear(); } catch (e) { }
     }
 
     this.recaptchaVerifier = new firebase.auth.RecaptchaVerifier(containerId, {
@@ -333,8 +333,8 @@ class FirebaseService {
             <strong>${isConn ? 'Firebase Firestore Live & Active' : 'Setup Firebase Credentials'}</strong>
             <div style="font-size: 12px; margin-top: 4px; color: var(--text-muted);">
               ${isConn
-                ? 'Real-time onSnapshot listeners are listening to Amazon, Flipkart, Meesho & Blinkit collections.'
-                : 'Enter your Firebase Web App credentials from the Firebase Console to enable real-time Cloud Firestore updates and Firebase Authentication.'}
+        ? 'Real-time onSnapshot listeners are listening to Amazon, Flipkart, Meesho & Blinkit collections.'
+        : 'Enter your Firebase Web App credentials from the Firebase Console to enable real-time Cloud Firestore updates and Firebase Authentication.'}
             </div>
           </div>
         </div>
@@ -439,7 +439,7 @@ class FirebaseService {
           },
           body: JSON.stringify(newConfig)
         });
-      } catch (err) {}
+      } catch (err) { }
 
       const result = this.connect(newConfig);
       if (result.success) {

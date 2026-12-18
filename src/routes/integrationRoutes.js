@@ -23,11 +23,22 @@ router.get('/specs', requireAuth, (req, res) => {
 // Upload Fallback Marketplace Report (Amazon MTR/settlement, Flipkart xlsx, Meesho CSV, Blinkit CSV)
 router.post('/report-upload', requireAuth, requireRole(['Admin', 'Accounts']), upload.single('reportFile'), (req, res) => {
   try {
+    const { accountId, marketplace } = req.body || {};
+    if (accountId) {
+      const targetAccount = db.findById(TABLES.MARKETPLACE_ACCOUNTS, accountId) ||
+                            db.findOne(TABLES.MARKETPLACE_ACCOUNTS, a => a.sellerId === accountId || a.id === accountId);
+      if (targetAccount && (targetAccount.connectionStatus === 'disabled' || targetAccount.isActive === false)) {
+        return res.status(400).json({
+          success: false,
+          error: `Target account "${targetAccount.accountName}" is deactivated. Please reactivate the account under Accounts management before uploading new reports.`
+        });
+      }
+    }
+
     if (!req.file) {
       return res.status(400).json({ success: false, error: 'Please upload a valid report file.' });
     }
 
-    const { accountId, marketplace } = req.body;
     if (!accountId || !marketplace) {
       return res.status(400).json({ success: false, error: 'accountId and marketplace parameters are required.' });
     }

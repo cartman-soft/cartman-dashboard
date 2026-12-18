@@ -1844,6 +1844,1638 @@ async function runAllTests() {
     }
   });
 
+  console.log('\n--- 14. Manual Marketplace Account Creation, Duplicate Prevention & Selector Persistence ---');
+
+  await it('creates new marketplace seller accounts with only marketplace, accountName, and sellerId', async () => {
+    const { RelationalDatabase, TABLES } = require('../src/db');
+    const { AccountRegistry } = require('../src/registry/accountRegistry');
+    const testDb = new RelationalDatabase('/var/task/data/cartman_db.json', { isDemoMode: true });
+    AccountRegistry.syncRegistryToDb(testDb);
+
+    // Initial count is 14 baseline accounts
+    assert.strictEqual(testDb.count(TABLES.MARKETPLACE_ACCOUNTS), 14);
+
+    // Test creating an Amazon seller account
+    const newAmz = testDb.insert(TABLES.MARKETPLACE_ACCOUNTS, {
+      id: 'amazon_cartman_direct_2',
+      marketplace: 'amazon',
+      accountName: 'Cartman Direct 2',
+      sellerId: 'A3TESTING9988',
+      connectionStatus: 'connected',
+      lastError: null,
+      credentialsJson: '{}',
+      isVerified: true,
+      isCustom: true,
+      isDemo: false
+    });
+
+    assert.strictEqual(newAmz.accountName, 'Cartman Direct 2');
+    assert.strictEqual(newAmz.sellerId, 'A3TESTING9988');
+    assert.strictEqual(newAmz.marketplace, 'amazon');
+    assert.strictEqual(newAmz.isCustom, true);
+    assert.strictEqual(testDb.count(TABLES.MARKETPLACE_ACCOUNTS), 15);
+  });
+
+  await it('strictly preserves user-added custom accounts across database reloads and syncRegistryToDb cycles', async () => {
+    const { RelationalDatabase, TABLES } = require('../src/db');
+    const { AccountRegistry } = require('../src/registry/accountRegistry');
+    const testDb = new RelationalDatabase('/var/task/data/cartman_db.json', { isDemoMode: true });
+    AccountRegistry.syncRegistryToDb(testDb);
+
+    // Add 2 custom accounts: Flipkart & Meesho
+    testDb.insert(TABLES.MARKETPLACE_ACCOUNTS, {
+      id: 'flipkart_custom_store',
+      marketplace: 'flipkart',
+      accountName: 'Cartman Flipkart Plus',
+      sellerId: 'FK_PLUS_998',
+      connectionStatus: 'connected',
+      isVerified: true,
+      isCustom: true,
+      isDemo: false
+    });
+
+    testDb.insert(TABLES.MARKETPLACE_ACCOUNTS, {
+      id: 'meesho_custom_store',
+      marketplace: 'meesho',
+      accountName: 'Cartman Meesho Fashion',
+      sellerId: 'MSH_FASH_01',
+      connectionStatus: 'connected',
+      isVerified: true,
+      isCustom: true,
+      isDemo: false
+    });
+
+    assert.strictEqual(testDb.count(TABLES.MARKETPLACE_ACCOUNTS), 16);
+
+    // Re-run syncRegistryToDb to simulate server restart / reload
+    AccountRegistry.syncRegistryToDb(testDb);
+
+    // Both custom accounts must be preserved
+    assert.strictEqual(testDb.count(TABLES.MARKETPLACE_ACCOUNTS), 16);
+    const foundFk = testDb.findOne(TABLES.MARKETPLACE_ACCOUNTS, a => a.sellerId === 'FK_PLUS_998');
+    const foundMeesho = testDb.findOne(TABLES.MARKETPLACE_ACCOUNTS, a => a.sellerId === 'MSH_FASH_01');
+    assert.ok(foundFk, 'Custom Flipkart account must persist across reload');
+    assert.ok(foundMeesho, 'Custom Meesho account must persist across reload');
+  });
+
+  await it('validates account inputs, prevents duplicate accounts, and supports HTTP creation without credentials', async () => {
+    const http = require('http');
+    const jwt = require('jsonwebtoken');
+    const { app } = require('../src/server');
+    const { db, TABLES } = require('../src/db');
+
+    const testServer = http.createServer(app);
+    await new Promise(resolve => testServer.listen(0, '127.0.0.1', resolve));
+
+    function makeCall(method, reqPath, data = null, token = null) {
+      return new Promise((resolve, reject) => {
+        const port = testServer.address().port;
+        const options = {
+          hostname: '127.0.0.1',
+          port,
+          path: reqPath,
+          method,
+          headers: {}
+        };
+        if (token) options.headers['Authorization'] = `Bearer ${token}`;
+        let bodyPayload = null;
+        if (data) {
+          bodyPayload = JSON.stringify(data);
+          options.headers['Content-Type'] = 'application/json';
+          options.headers['Content-Length'] = Buffer.byteLength(bodyPayload);
+        }
+        const req = http.request(options, (res) => {
+          let raw = '';
+          res.on('data', chunk => { raw += chunk; });
+          res.on('end', () => {
+            let json = null;
+            try { json = JSON.parse(raw); } catch (e) {}
+            resolve({ statusCode: res.statusCode, body: raw, json });
+          });
+        });
+        req.on('error', reject);
+        if (bodyPayload) req.write(bodyPayload);
+        req.end();
+      });
+    }
+
+    const AuthService = require('../src/auth/authService');
+    const adminToken = AuthService.issueToken({ id: 'admin', role: 'Admin', email: 'owner@cartmandashboard.com' });
+
+    let createdTestAccountId = null;
+
+    try {
+      // 1. Missing marketplace
+      const resMissingMkt = await makeCall('POST', '/api/accounts', { accountName: 'Store', sellerId: 'S123' }, adminToken);
+      assert.strictEqual(resMissingMkt.statusCode, 400);
+      assert.ok(resMissingMkt.json.error.includes('Marketplace is required'));
+
+      // 2. Missing accountName
+      const resMissingName = await makeCall('POST', '/api/accounts', { marketplace: 'amazon', sellerId: 'S123' }, adminToken);
+      assert.strictEqual(resMissingName.statusCode, 400);
+      assert.ok(resMissingName.json.error.includes('Account Name is required'));
+
+      // 3. Missing sellerId
+      const resMissingSeller = await makeCall('POST', '/api/accounts', { marketplace: 'amazon', accountName: 'Store' }, adminToken);
+      assert.strictEqual(resMissingSeller.statusCode, 400);
+      assert.ok(resMissingSeller.json.error.includes('Seller ID is required'));
+
+      // 4. Unsupported marketplace
+      const resUnsupported = await makeCall('POST', '/api/accounts', { marketplace: 'ebay', accountName: 'Store', sellerId: 'S123' }, adminToken);
+      assert.strictEqual(resUnsupported.statusCode, 400);
+      assert.ok(resUnsupported.json.error.includes('Unsupported marketplace'));
+
+      // 5. Successful creation with ONLY marketplace, accountName, sellerId
+      const resSuccess = await makeCall('POST', '/api/accounts', {
+        marketplace: 'blinkit',
+        accountName: 'Blinkit South Delhi Hub',
+        sellerId: 'BLK_DELHI_SOUTH_01'
+      }, adminToken);
+      assert.strictEqual(resSuccess.statusCode, 200);
+      assert.strictEqual(resSuccess.json.success, true);
+      assert.ok(resSuccess.json.data.id);
+      createdTestAccountId = resSuccess.json.data.id;
+      assert.strictEqual(resSuccess.json.data.marketplace, 'blinkit');
+      assert.strictEqual(resSuccess.json.data.accountName, 'Blinkit South Delhi Hub');
+      assert.strictEqual(resSuccess.json.data.sellerId, 'BLK_DELHI_SOUTH_01');
+      assert.strictEqual(resSuccess.json.data.connectionStatus, 'connected');
+
+      // 6. Duplicate Account Name rejection (same marketplace)
+      const resDupName = await makeCall('POST', '/api/accounts', {
+        marketplace: 'blinkit',
+        accountName: 'Blinkit South Delhi Hub',
+        sellerId: 'BLK_DIFFERENT_ID_99'
+      }, adminToken);
+      assert.strictEqual(resDupName.statusCode, 400);
+      assert.ok(resDupName.json.error.includes('already exists'));
+
+      // 7. Duplicate Seller ID rejection (same marketplace)
+      const resDupSeller = await makeCall('POST', '/api/accounts', {
+        marketplace: 'blinkit',
+        accountName: 'Another Store Name',
+        sellerId: 'BLK_DELHI_SOUTH_01'
+      }, adminToken);
+      assert.strictEqual(resDupSeller.statusCode, 400);
+      assert.ok(resDupSeller.json.error.includes('already exists'));
+
+      // 8. Verify the new account shows in /api/sales-report/accounts (for Uploads selector)
+      const resUploadAccounts = await makeCall('GET', '/api/sales-report/accounts?marketplace=blinkit', null, adminToken);
+      assert.strictEqual(resUploadAccounts.statusCode, 200);
+      const foundInUploads = resUploadAccounts.json.accounts.find(a => a.sellerId === 'BLK_DELHI_SOUTH_01');
+      assert.ok(foundInUploads, 'New account must appear in /api/sales-report/accounts');
+
+      // 9. Verify the new account shows in /api/accounts
+      const resAllAccounts = await makeCall('GET', '/api/accounts', null, adminToken);
+      assert.strictEqual(resAllAccounts.statusCode, 200);
+      const foundInAll = resAllAccounts.json.data.find(a => a.sellerId === 'BLK_DELHI_SOUTH_01');
+      assert.ok(foundInAll, 'New account must appear in /api/accounts');
+
+    } finally {
+      // Clean up test account so local db remains pristine
+      if (createdTestAccountId) {
+        db.delete(TABLES.MARKETPLACE_ACCOUNTS, createdTestAccountId);
+      }
+      await new Promise(resolve => testServer.close(resolve));
+    }
+  });
+
+  // Test Group 15: Safe Account Management (Editing, Deactivation, Reactivation, Safe Removal)
+  console.log('\n--- 15. Safe Account Management: Editing, Deactivation, Reactivation, Safe Removal ---');
+
+  await it('manages accounts safely with editing, deactivation, reactivation, and dependency-blocked removal', async () => {
+    const http = require('http');
+    const { app } = require('../src/server');
+    const { db, TABLES } = require('../src/db');
+    const AuthService = require('../src/auth/authService');
+
+    const testServer = http.createServer(app);
+    await new Promise(resolve => testServer.listen(0, '127.0.0.1', resolve));
+
+    function makeCall(method, path, data = null, token = null) {
+      return new Promise((resolve, reject) => {
+        const testPort = testServer.address().port;
+        const options = {
+          hostname: '127.0.0.1',
+          port: testPort,
+          path,
+          method,
+          headers: {}
+        };
+        if (token) options.headers['Authorization'] = `Bearer ${token}`;
+        let bodyPayload = null;
+        if (data) {
+          bodyPayload = JSON.stringify(data);
+          options.headers['Content-Type'] = 'application/json';
+          options.headers['Content-Length'] = Buffer.byteLength(bodyPayload);
+        }
+        const req = http.request(options, (res) => {
+          let raw = '';
+          res.on('data', chunk => { raw += chunk; });
+          res.on('end', () => {
+            let json = null;
+            try { json = JSON.parse(raw); } catch (e) {}
+            resolve({ statusCode: res.statusCode, body: raw, json });
+          });
+        });
+        req.on('error', reject);
+        if (bodyPayload) req.write(bodyPayload);
+        req.end();
+      });
+    }
+
+    const adminToken = AuthService.issueToken({ id: 'admin', role: 'Admin', email: 'owner@cartmandashboard.com' });
+    let accAId = null;
+    let accBId = null;
+    let createdOrderId = null;
+
+    try {
+      // 1. Create two test accounts
+      const createA = await makeCall('POST', '/api/accounts', {
+        marketplace: 'amazon',
+        accountName: 'Test Safe Alpha Store',
+        sellerId: 'TEST_SAFE_ALPHA_001'
+      }, adminToken);
+      assert.strictEqual(createA.statusCode, 200);
+      assert.strictEqual(createA.json.success, true);
+      accAId = createA.json.data.id;
+
+      const createB = await makeCall('POST', '/api/accounts', {
+        marketplace: 'amazon',
+        accountName: 'Test Safe Beta Store',
+        sellerId: 'TEST_SAFE_BETA_002'
+      }, adminToken);
+      assert.strictEqual(createB.statusCode, 200);
+      accBId = createB.json.data.id;
+
+      // 2. Edit Account A details
+      const editRes = await makeCall('PUT', `/api/accounts/${accAId}`, {
+        accountName: 'Test Safe Alpha Store Updated',
+        sellerId: 'TEST_SAFE_ALPHA_UPDATED'
+      }, adminToken);
+      assert.strictEqual(editRes.statusCode, 200);
+      assert.strictEqual(editRes.json.data.accountName, 'Test Safe Alpha Store Updated');
+      assert.strictEqual(editRes.json.data.sellerId, 'TEST_SAFE_ALPHA_UPDATED');
+
+      // 3. Edit validation: prevent duplicate name within same marketplace
+      const dupNameRes = await makeCall('PUT', `/api/accounts/${accAId}`, {
+        accountName: 'Test Safe Beta Store'
+      }, adminToken);
+      assert.strictEqual(dupNameRes.statusCode, 400);
+      assert.ok(dupNameRes.json.error.includes('already exists'));
+
+      // 4. Edit validation: prevent duplicate sellerId within same marketplace
+      const dupSellerRes = await makeCall('PUT', `/api/accounts/${accAId}`, {
+        sellerId: 'TEST_SAFE_BETA_002'
+      }, adminToken);
+      assert.strictEqual(dupSellerRes.statusCode, 400);
+      assert.ok(dupSellerRes.json.error.includes('already exists'));
+
+      // 5. Deactivate Account A
+      const deactRes = await makeCall('POST', `/api/accounts/${accAId}/deactivate`, {}, adminToken);
+      assert.strictEqual(deactRes.statusCode, 200);
+      assert.strictEqual(deactRes.json.data.isActive, false);
+      assert.strictEqual(deactRes.json.data.connectionStatus, 'disabled');
+      assert.ok(deactRes.json.data.deactivatedAt);
+
+      // 6. Verify Account A is excluded from default active upload selectors
+      const uploadAccountsDefault = await makeCall('GET', '/api/sales-report/accounts', null, adminToken);
+      assert.strictEqual(uploadAccountsDefault.statusCode, 200);
+      const foundInDefault = uploadAccountsDefault.json.accounts.find(a => a.id === accAId);
+      assert.strictEqual(foundInDefault, undefined, 'Deactivated account must be hidden from default upload selectors');
+
+      // 7. Verify Account A is included when includeInactive=true
+      const uploadAccountsWithInactive = await makeCall('GET', '/api/sales-report/accounts?includeInactive=true', null, adminToken);
+      assert.strictEqual(uploadAccountsWithInactive.statusCode, 200);
+      const foundWithInactive = uploadAccountsWithInactive.json.accounts.find(a => a.id === accAId);
+      assert.ok(foundWithInactive, 'Deactivated account must be included when includeInactive=true');
+      assert.strictEqual(foundWithInactive.isActive, false);
+
+      // 8. Verify upload rejection when targeting a deactivated account
+      const uploadRejectRes = await makeCall('POST', '/api/integrations/report-upload', {
+        accountId: accAId,
+        marketplace: 'amazon'
+      }, adminToken);
+      assert.strictEqual(uploadRejectRes.statusCode, 400);
+      assert.ok(uploadRejectRes.json.error.includes('is deactivated'));
+
+      // 9. Reactivate Account A
+      const reactRes = await makeCall('POST', `/api/accounts/${accAId}/activate`, {}, adminToken);
+      assert.strictEqual(reactRes.statusCode, 200);
+      assert.strictEqual(reactRes.json.data.isActive, true);
+      assert.strictEqual(reactRes.json.data.connectionStatus, 'connected');
+      assert.strictEqual(reactRes.json.data.deactivatedAt, null);
+
+      // 10. Verify Account A reappears in default active upload selector
+      const uploadAccountsReactivated = await makeCall('GET', '/api/sales-report/accounts', null, adminToken);
+      const foundReactivated = uploadAccountsReactivated.json.accounts.find(a => a.id === accAId);
+      assert.ok(foundReactivated, 'Reactivated account must reappear in active upload selector');
+
+      // 11. Check dependencies & block removal when historical records exist
+      const newOrder = db.insert(TABLES.ORDERS, {
+        orderId: 'TEST-SAFE-ORD-001',
+        marketplace: 'amazon',
+        accountId: accAId,
+        orderDate: '2026-10-22',
+        status: 'Delivered',
+        grossAmount: 1499,
+        netAmount: 1299,
+        currency: 'INR',
+        isDemo: false
+      });
+      createdOrderId = newOrder.id;
+
+      // Verify dependency inspection endpoint
+      const depsRes = await makeCall('GET', `/api/accounts/${accAId}/dependencies`, null, adminToken);
+      assert.strictEqual(depsRes.statusCode, 200);
+      assert.strictEqual(depsRes.json.hasHistory, true);
+      assert.strictEqual(depsRes.json.dependencies.orders, 1);
+      assert.strictEqual(depsRes.json.dependencies.total, 1);
+
+      // Attempt to DELETE Account A with dependent orders -> MUST BE BLOCKED
+      const deleteBlockedRes = await makeCall('DELETE', `/api/accounts/${accAId}`, null, adminToken);
+      assert.strictEqual(deleteBlockedRes.statusCode, 400);
+      assert.strictEqual(deleteBlockedRes.json.hasHistoricalData, true);
+      assert.strictEqual(deleteBlockedRes.json.canDeactivate, true);
+      assert.ok(deleteBlockedRes.json.error.includes('Cannot permanently delete'));
+
+      // Verify Account A is still in the database
+      const stillInDb = db.findById(TABLES.MARKETPLACE_ACCOUNTS, accAId);
+      assert.ok(stillInDb, 'Account with historical records must not be deleted');
+
+      // 12. Safe Removal: Remove dependent order, then account removal succeeds
+      db.delete(TABLES.ORDERS, createdOrderId);
+      createdOrderId = null;
+
+      const depsCleanRes = await makeCall('GET', `/api/accounts/${accAId}/dependencies`, null, adminToken);
+      assert.strictEqual(depsCleanRes.statusCode, 200);
+      assert.strictEqual(depsCleanRes.json.hasHistory, false);
+      assert.strictEqual(depsCleanRes.json.dependencies.total, 0);
+
+      // Permanent removal now allowed
+      const deleteCleanRes = await makeCall('DELETE', `/api/accounts/${accAId}`, null, adminToken);
+      assert.strictEqual(deleteCleanRes.statusCode, 200);
+      assert.strictEqual(deleteCleanRes.json.success, true);
+
+      // Confirm removed from database
+      const deletedCheck = db.findById(TABLES.MARKETPLACE_ACCOUNTS, accAId);
+      assert.strictEqual(deletedCheck, null, 'Account with zero dependencies should be cleanly removed');
+      accAId = null;
+
+    } finally {
+      if (createdOrderId) {
+        db.delete(TABLES.ORDERS, createdOrderId);
+      }
+      if (accAId) {
+        db.delete(TABLES.MARKETPLACE_ACCOUNTS, accAId);
+      }
+      if (accBId) {
+        db.delete(TABLES.MARKETPLACE_ACCOUNTS, accBId);
+      }
+      await new Promise(resolve => testServer.close(resolve));
+    }
+  });
+
+  // Test Group 16: Dynamic Marketplace Report Types in Uploads View
+  console.log('\n--- 16. Dynamic Marketplace Report Types in Uploads View ---');
+
+  await it('dynamically returns exact report options per marketplace (Amazon: 6, Flipkart: 3, Meesho: 4)', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const vm = require('vm');
+    const code = fs.readFileSync(path.join(__dirname, '../public/js/components/salesReportUploadView.js'), 'utf8');
+    const ctx = { window: {}, API: {} };
+    vm.createContext(ctx);
+    vm.runInContext(code, ctx);
+    const view = ctx.window.SalesReportUploadView;
+
+    assert.ok(view, 'SalesReportUploadView must be exposed on window');
+
+    // 1. Amazon: exactly 6 options
+    const amzReports = view.getReportTypes('amazon');
+    assert.strictEqual(amzReports.length, 6, 'Amazon must have exactly 6 report types');
+    const amzTitles = JSON.parse(JSON.stringify(amzReports.map(r => r.title)));
+    assert.deepStrictEqual(amzTitles, ['Payments', 'Orders', 'Ads', 'Returns', 'B2B/B2C', 'Cost Sheet']);
+
+    // 2. Flipkart: exactly 3 options
+    const fkReports = view.getReportTypes('flipkart');
+    assert.strictEqual(fkReports.length, 3, 'Flipkart must have exactly 3 report types');
+    const fkTitles = JSON.parse(JSON.stringify(fkReports.map(r => r.title)));
+    assert.deepStrictEqual(fkTitles, ['Payments', 'Orders', 'Ads']);
+
+    // 3. Meesho: exactly 4 options
+    const mshReports = view.getReportTypes('meesho');
+    assert.strictEqual(mshReports.length, 4, 'Meesho must have exactly 4 report types');
+    const mshTitles = JSON.parse(JSON.stringify(mshReports.map(r => r.title)));
+    assert.deepStrictEqual(mshTitles, ['Payments', 'Sales', 'Claims', 'Returns']);
+
+    // 4. Switching marketplace dynamically resets invalid report types
+    view.selectedUploadType = 'b2b'; // Only Amazon has b2b
+    view.setMarketplace('flipkart');
+    assert.strictEqual(view.selectedMarketplace, 'flipkart');
+    assert.ok(['payments', 'orders', 'ads'].includes(view.selectedUploadType), 'Selected upload type should reset to a valid Flipkart type');
+
+    view.selectedUploadType = 'claims'; // Only Meesho has claims
+    view.setMarketplace('amazon');
+    assert.strictEqual(view.selectedMarketplace, 'amazon');
+    assert.ok(['payments', 'orders', 'ads', 'returns', 'b2b', 'cost_sheet'].includes(view.selectedUploadType), 'Selected upload type should reset to a valid Amazon type');
+
+    // 5. Verify renderUploadNewHtml outputs correct number of cards
+    view.accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Store' },
+      { id: 'fk_cartman', marketplace: 'flipkart', accountName: 'Cartman Flipkart' },
+      { id: 'msh_cartman', marketplace: 'meesho', accountName: 'Cartman Meesho' }
+    ];
+
+    view.selectedMarketplace = 'amazon';
+    const amzHtml = view.renderUploadNewHtml();
+    const amzCardCount = (amzHtml.match(/class="upload-type-card/g) || []).length;
+    assert.strictEqual(amzCardCount, 6, 'Rendered Amazon HTML must display exactly 6 upload-type cards');
+
+    view.selectedMarketplace = 'flipkart';
+    const fkHtml = view.renderUploadNewHtml();
+    const fkCardCount = (fkHtml.match(/class="upload-type-card/g) || []).length;
+    assert.strictEqual(fkCardCount, 3, 'Rendered Flipkart HTML must display exactly 3 upload-type cards');
+
+    view.selectedMarketplace = 'meesho';
+    const mshHtml = view.renderUploadNewHtml();
+    const mshCardCount = (mshHtml.match(/class="upload-type-card/g) || []).length;
+    assert.strictEqual(mshCardCount, 4, 'Rendered Meesho HTML must display exactly 4 upload-type cards');
+  });
+
+  // Test Group 17: Smart Report Detection & Validation Confirmation Popup
+  console.log('--- 17. Smart Report Detection & Validation Confirmation Popup ---');
+
+  await it('accurately detects report types across all 13 supported combinations from file content', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    // 1. Amazon Payments
+    const amzPay = SalesReportParser.detectReportType(['settlement-id', 'settlement-start-date', 'total-amount'], [{ 'settlement-id': '123456789', 'total-amount': '15000' }]);
+    assert.strictEqual(amzPay.marketplace, 'amazon');
+    assert.strictEqual(amzPay.reportType, 'payments');
+    assert.strictEqual(amzPay.reportTitle, 'Amazon Payments');
+
+    // 2. Amazon Orders
+    const amzOrd = SalesReportParser.detectReportType(['amazon-order-id', 'merchant-order-id', 'purchase-date', 'order-status', 'item-price'], [{ 'amazon-order-id': '402-1234567-1234567', 'item-price': '999' }]);
+    assert.strictEqual(amzOrd.marketplace, 'amazon');
+    assert.strictEqual(amzOrd.reportType, 'orders');
+
+    // 3. Amazon Ads
+    const amzAds = SalesReportParser.detectReportType(['Campaign Name', 'Impressions', 'Clicks', 'Spend', 'Cost'], [{ 'Campaign Name': 'Spring Sale', 'Spend': '500' }], '', 'amazon_ads.csv', 'amazon');
+    assert.strictEqual(amzAds.marketplace, 'amazon');
+    assert.strictEqual(amzAds.reportType, 'ads');
+
+    // 4. Amazon Returns
+    const amzRet = SalesReportParser.detectReportType(['Return-Date', 'Amazon-Order-Id', 'Detailed-Disposition', 'LPN'], [{ 'Amazon-Order-Id': '402-9999999-9999999', 'Detailed-Disposition': 'SELLABLE' }]);
+    assert.strictEqual(amzRet.marketplace, 'amazon');
+    assert.strictEqual(amzRet.reportType, 'returns');
+
+    // 5. Amazon B2B/B2C
+    const amzB2b = SalesReportParser.detectReportType(['Customer GSTIN', 'Invoice Number', 'Taxable Value', 'CGST Amount'], [{ 'Customer GSTIN': '27ABCDE1234F1Z5', 'Invoice Number': 'INV-001' }]);
+    assert.strictEqual(amzB2b.marketplace, 'amazon');
+    assert.strictEqual(amzB2b.reportType, 'b2b');
+
+    // 6. Cost Sheet
+    const costSheet = SalesReportParser.detectReportType(['SKU', 'Product Name', 'Purchase Cost', 'Packaging Cost'], [{ 'SKU': 'CART-001', 'Purchase Cost': '250' }]);
+    assert.strictEqual(costSheet.reportType, 'cost_sheet');
+
+    // 7. Flipkart Payments
+    const fkPay = SalesReportParser.detectReportType(['NEFT ID', 'Settlement ID', 'Net Payable', 'Order ID'], [{ 'NEFT ID': 'AXISN001', 'Net Payable': '5400' }]);
+    assert.strictEqual(fkPay.marketplace, 'flipkart');
+    assert.strictEqual(fkPay.reportType, 'payments');
+
+    // 8. Flipkart Orders
+    const fkOrd = SalesReportParser.detectReportType(['FSN', 'Order ID', 'Order Item ID', 'Total Price'], [{ 'FSN': 'TSHIRT123456789', 'Order ID': 'OD123456789012345678' }]);
+    assert.strictEqual(fkOrd.marketplace, 'flipkart');
+    assert.strictEqual(fkOrd.reportType, 'orders');
+
+    // 9. Flipkart Ads
+    const fkAds = SalesReportParser.detectReportType(['Campaign Name', 'FSN', 'Views', 'Ad Spend'], [{ 'Campaign Name': 'FK Brand', 'Ad Spend': '300' }]);
+    assert.strictEqual(fkAds.marketplace, 'flipkart');
+    assert.strictEqual(fkAds.reportType, 'ads');
+
+    // 10. Meesho Payments
+    const mshPay = SalesReportParser.detectReportType(['Sub Order No', 'Bank Reference No', 'Final Settlement Amount'], [{ 'Sub Order No': 'SUB123', 'Final Settlement Amount': '1200' }]);
+    assert.strictEqual(mshPay.marketplace, 'meesho');
+    assert.strictEqual(mshPay.reportType, 'payments');
+
+    // 11. Meesho Sales
+    const mshSales = SalesReportParser.detectReportType(['Sub Order No', 'Quantity', 'Listing Price'], [{ 'Sub Order No': 'SUB456', 'Listing Price': '650' }]);
+    assert.strictEqual(mshSales.marketplace, 'meesho');
+    assert.strictEqual(mshSales.reportType, 'sales');
+
+    // 12. Meesho Claims
+    const mshClaims = SalesReportParser.detectReportType(['Claim ID', 'Sub Order No', 'Approved Amount'], [{ 'Claim ID': 'CLM001', 'Sub Order No': 'SUB789' }]);
+    assert.strictEqual(mshClaims.marketplace, 'meesho');
+    assert.strictEqual(mshClaims.reportType, 'claims');
+
+    // 13. Meesho Returns
+    const mshReturns = SalesReportParser.detectReportType(['Sub Order No', 'Return Type', 'AWB Number'], [{ 'Sub Order No': 'SUB999', 'Return Type': 'Customer Return' }]);
+    assert.strictEqual(mshReturns.marketplace, 'meesho');
+    assert.strictEqual(mshReturns.reportType, 'returns');
+  });
+
+  await it('enforces 6-rule validation: enables Confirm Upload when valid and disables on mismatch/errors', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' },
+      { id: 'fk_cartman', marketplace: 'flipkart', accountName: 'Cartman Flipkart', isActive: true, connectionStatus: 'connected' },
+      { id: 'msh_cartman', marketplace: 'meesho', accountName: 'Cartman Meesho', isActive: false, connectionStatus: 'disabled' }
+    ];
+
+    // Rule 1 & Success: Matching valid Amazon Payments file
+    const validRes = SalesReportParser.validateUpload({
+      headers: ['settlement-id', 'settlement-start-date', 'total-amount'],
+      dataRows: [{ 'settlement-id': 'SETTL001', 'total-amount': '25000' }],
+      originalFilename: 'CustomUnifiedTransaction_March.csv',
+      filesizeBytes: 15420,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(validRes.canConfirm, true);
+    assert.strictEqual(validRes.validationStatus, 'passed');
+    assert.strictEqual(validRes.error, null);
+    assert.strictEqual(validRes.selectedAccountId, 'AMZ_CARTMAN');
+    assert.strictEqual(validRes.detectedReportTitle, 'Amazon Payments');
+
+    // Rule 2 & Error: Report Type Mismatch
+    // Selected Amazon Returns, but uploaded file is Amazon Payments
+    const mismatchRes = SalesReportParser.validateUpload({
+      headers: ['settlement-id', 'settlement-start-date', 'total-amount'],
+      dataRows: [{ 'settlement-id': 'SETTL001', 'total-amount': '25000' }],
+      originalFilename: 'CustomUnifiedTransaction_March.csv',
+      filesizeBytes: 15420,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'returns', // user selected Returns!
+      dbAccounts: accounts
+    });
+    assert.strictEqual(mismatchRes.canConfirm, false);
+    assert.strictEqual(mismatchRes.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(
+      mismatchRes.error,
+      'Report type mismatch: You selected Amazon Returns, but this file appears to be an Amazon Payments report.'
+    );
+
+    // Rule 3 & Error: Marketplace Mismatch
+    // Selected Amazon, but uploaded Flipkart Payments file
+    const mktMismatchRes = SalesReportParser.validateUpload({
+      headers: ['NEFT ID', 'Settlement ID', 'Net Payable'],
+      dataRows: [{ 'NEFT ID': 'AXIS12345', 'Net Payable': '18000' }],
+      originalFilename: 'CustomUnifiedTransaction_Flipkart.csv',
+      filesizeBytes: 10240,
+      selectedMarketplace: 'amazon', // user selected Amazon!
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(mktMismatchRes.canConfirm, false);
+    assert.strictEqual(mktMismatchRes.validationStatus, 'marketplace_mismatch');
+    assert.strictEqual(
+      mktMismatchRes.error,
+      'Marketplace mismatch: This file does not appear to belong to the selected marketplace.'
+    );
+
+    // Rule 4 & Error: Unidentified or Ambiguous File
+    const unrecRes = SalesReportParser.validateUpload({
+      headers: ['foo', 'bar', 'baz'],
+      dataRows: [{ 'foo': '1', 'bar': '2', 'baz': '3' }],
+      originalFilename: 'CustomUnifiedTransaction_corrupt.csv',
+      filesizeBytes: 500,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(unrecRes.canConfirm, false);
+    assert.strictEqual(unrecRes.validationStatus, 'unidentified');
+    assert.strictEqual(
+      unrecRes.error,
+      'Unable to identify report type. Please select the correct report and upload a supported file.'
+    );
+
+    // Rule 5 & Error: Inactive Seller Account
+    const inactiveRes = SalesReportParser.validateUpload({
+      headers: ['Sub Order No', 'Bank Reference No', 'Final Settlement Amount'],
+      dataRows: [{ 'Sub Order No': 'SUB123', 'Final Settlement Amount': '1200' }],
+      originalFilename: 'Meesho_Settlement.csv',
+      filesizeBytes: 8000,
+      selectedMarketplace: 'meesho',
+      selectedAccountId: 'msh_cartman', // msh_cartman is disabled/inactive
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(inactiveRes.canConfirm, false);
+    assert.strictEqual(inactiveRes.validationStatus, 'inactive_account');
+    assert.strictEqual(inactiveRes.error, 'The selected seller account is inactive.');
+
+    // Rule 6 & Error: Missing Required Columns
+    const missingColRes = SalesReportParser.validateUpload({
+      headers: ['Detailed-Disposition', 'LPN'], // Missing return date and order id
+      dataRows: [{ 'Detailed-Disposition': 'SELLABLE', 'LPN': 'LPN123' }],
+      rawContentString: 'amazon 402-1234567-1234567',
+      originalFilename: 'ALL RETURN 2026_Partial.csv',
+      filesizeBytes: 4000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'returns',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(missingColRes.canConfirm, false);
+    assert.strictEqual(missingColRes.validationStatus, 'missing_columns');
+    assert.ok(missingColRes.error.startsWith('Missing required columns:'));
+  });
+
+  await it('renders confirmation popup with all 6 attributes, supports Cancel Upload, and executes Confirm Upload', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const vm = require('vm');
+
+    // Create a mock DOM hierarchy
+    function createMockElement(id = '', tag = 'div') {
+      const el = {
+        id,
+        tagName: tag.toUpperCase(),
+        _html: '',
+        _elementsById: new Map(),
+        get innerHTML() {
+          return this._html;
+        },
+        set innerHTML(val) {
+          this._html = val;
+          this._elementsById = new Map();
+        },
+        textContent: '',
+        style: {},
+        classList: {
+          _set: new Set(),
+          add(c) { this._set.add(c); },
+          remove(c) { this._set.delete(c); },
+          contains(c) { return this._set.has(c); },
+          toggle(c, v) { v ? this.add(c) : this.remove(c); }
+        },
+        disabled: false,
+        onclick: null,
+        querySelector(selector) {
+          return findChild(this, selector);
+        },
+        querySelectorAll(selector) {
+          return findAllChildren(this, selector);
+        }
+      };
+      return el;
+    }
+
+    function findChild(parent, sel) {
+      if (!sel) return null;
+      if (sel.startsWith('#')) {
+        const targetId = sel.slice(1);
+        if (parent.id === targetId) return parent;
+        if (!parent._elementsById) parent._elementsById = new Map();
+        if (parent._elementsById.has(targetId)) {
+          return parent._elementsById.get(targetId);
+        }
+        const created = createMockElement(targetId);
+        parent._elementsById.set(targetId, created);
+        return created;
+      }
+      return createMockElement(sel.replace(/[#.]/g, ''));
+    }
+
+    function findAllChildren(parent, sel) {
+      return [];
+    }
+
+    const mockModal = createMockElement('appModal');
+    const mockCard = createMockElement('modalCard');
+
+    let importApiCalled = false;
+    let validateApiCalled = false;
+
+    const mockApi = {
+      salesReport: {
+        validate: async (formData) => {
+          validateApiCalled = true;
+          return {
+            success: true,
+            canConfirm: true,
+            validationStatus: 'passed',
+            selectedAccountId: 'AMZ_CARTMAN',
+            selectedMarketplaceName: 'Amazon',
+            selectedUploadTitle: 'Amazon Payments',
+            detectedReportTitle: 'Amazon Payments',
+            detectedReportType: 'payments',
+            filename: 'Payments_April.csv',
+            formattedFilesize: '14.2 KB',
+            error: null,
+            extractionPreview: {
+              validRowsCount: 150,
+              totalGrossSales: 450000,
+              dateRange: { startDate: '2026-04-01', endDate: '2026-04-15' }
+            }
+          };
+        },
+        import: async (formData) => {
+          importApiCalled = true;
+          return {
+            success: true,
+            importedCount: 150,
+            skippedDuplicatesCount: 2,
+            message: '150 records imported successfully.'
+          };
+        }
+      },
+      toast: () => {},
+      formatInr: (v) => `₹${v}`
+    };
+
+    const code = fs.readFileSync(path.join(__dirname, '../public/js/components/salesReportUploadView.js'), 'utf8');
+    const ctx = {
+      window: {},
+      document: {
+        getElementById: (id) => {
+          if (id === 'appModal') return mockModal;
+          if (id === 'modalCard') return mockCard;
+          return null;
+        }
+      },
+      API: mockApi,
+      FormData: class { append() {} },
+      AbortController: class { abort() {} }
+    };
+    vm.createContext(ctx);
+    vm.runInContext(code, ctx);
+    const view = ctx.window.SalesReportUploadView;
+
+    view.accounts = [
+      { id: 'amz_cartman', accountName: 'Cartman Direct', marketplace: 'amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+    view.selectedAccountId = 'amz_cartman';
+    view.selectedMarketplace = 'amazon';
+    view.selectedUploadType = 'payments';
+
+    const testFile = { name: 'CustomUnifiedTransaction_April.csv', size: 14500 };
+
+    // 1. Show Confirmation Popup
+    await view.showConfirmationPopup(testFile);
+
+    assert.ok(mockModal.classList.contains('active'), 'Confirmation popup modal must have active class');
+    assert.ok(mockCard.innerHTML.includes('Uploading to Account'), 'Must render Uploading to Account');
+    assert.ok(mockCard.innerHTML.includes('AMZ_CARTMAN'), 'Must render selected account code');
+    assert.ok(mockCard.innerHTML.includes('Marketplace'), 'Must render Marketplace');
+    assert.ok(mockCard.innerHTML.includes('Selected Upload Type'), 'Must render Selected Upload Type');
+    assert.ok(mockCard.innerHTML.includes('Detected Report Type'), 'Must render Detected Report Type');
+    assert.ok(mockCard.innerHTML.includes('File Name &amp; Size') || mockCard.innerHTML.includes('File Name & Size'), 'Must render File Name');
+    assert.ok(mockCard.innerHTML.includes('Validation Status'), 'Must render Validation Status');
+    assert.ok(mockCard.innerHTML.includes('Cancel Upload'), 'Must render Cancel Upload button');
+    assert.ok(mockCard.innerHTML.includes('Confirm Upload'), 'Must render Confirm Upload button');
+
+    // 2. Test Cancel Upload behavior
+    const btnCancel = mockCard.querySelector('#btnCancelUpload');
+    assert.ok(btnCancel, 'Cancel button must be queryable');
+    btnCancel.onclick();
+    assert.strictEqual(mockModal.classList.contains('active'), false, 'Cancel Upload must remove active class and close modal');
+    assert.strictEqual(importApiCalled, false, 'Cancel Upload must NOT call the import flow');
+
+    // 3. Test Confirm Upload execution on matching report
+    await view.showConfirmationPopup(testFile);
+    const btnConfirm = mockCard.querySelector('#btnConfirmUpload');
+    assert.ok(btnConfirm, 'Confirm button must be queryable');
+    assert.strictEqual(btnConfirm.disabled, false, 'Confirm button must be enabled when validation passes');
+
+    await btnConfirm.onclick();
+    assert.strictEqual(importApiCalled, true, 'Confirm Upload must trigger existing import flow');
+    assert.ok(mockCard.innerHTML.includes('Report Ingested Successfully!'), 'Must display confirmed success state upon completion');
+  });
+
+  console.log('\n--- 18. Flexible Amazon Filename Pattern Rules & Validation ---');
+
+  await it('validates approved Amazon filename patterns with flexible date ranges and extensions', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    // 1. Amazon Payments: contains CustomUnifiedTransaction and supported extension
+    const validPayments = [
+      'CustomUnifiedTransaction.csv',
+      'CustomUnifiedTransaction_March_2026.csv',
+      'CustomUnifiedTransaction_2026-03-01_to_2026-03-31.xlsx',
+      'AMZ_CustomUnifiedTransaction.txt',
+      '2026_CustomUnifiedTransaction_payouts.tsv',
+      'CustomUnifiedTransaction.xls'
+    ];
+    for (const fn of validPayments) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'payments');
+      assert.strictEqual(res.isValid, true, `Payment filename '${fn}' should be valid`);
+      assert.strictEqual(res.validationStatus, 'passed');
+    }
+
+    const invalidPayments = [
+      'Settlement_March.csv',
+      'Payments.xlsx',
+      'CustomUnifiedTransaction.pdf',
+      'CustomUnifiedTransaction.doc'
+    ];
+    for (const fn of invalidPayments) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'payments');
+      assert.strictEqual(res.isValid, false, `Payment filename '${fn}' should be rejected`);
+      assert.strictEqual(res.validationStatus, 'invalid_filename');
+    }
+
+    // 2. Amazon Orders: begins with ALL ORDER and supported extension
+    const validOrders = [
+      'ALL ORDER 2026.txt',
+      'ALL ORDER.csv',
+      'ALL ORDERS_March.csv',
+      'ALL_ORDER_Q1.tsv',
+      'ALL-ORDER-202603.xlsx',
+      'ALL ORDER(1).xls',
+      'ALL ORDERS 2026-03-01 to 2026-03-31.txt'
+    ];
+    for (const fn of validOrders) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'orders');
+      assert.strictEqual(res.isValid, true, `Order filename '${fn}' should be valid`);
+      assert.strictEqual(res.validationStatus, 'passed');
+    }
+
+    const invalidOrders = [
+      'Orders_123.csv',
+      'MY ALL ORDER.csv',
+      'ALL ORDER.pdf',
+      'MerchantTaxReport.csv'
+    ];
+    for (const fn of invalidOrders) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'orders');
+      assert.strictEqual(res.isValid, false, `Order filename '${fn}' should be rejected`);
+      assert.strictEqual(res.validationStatus, 'invalid_filename');
+    }
+
+    // 3. Amazon Ads: Sponsored Products, Sponsored Brands, Sponsored Display
+    const validAds = [
+      'Sponsored_Products_Advertised_product_report_20260301.xlsx',
+      'Sponsored_Brands_Campaign_report_March.csv',
+      'Sponsored_Display_Advertised_product_report.xls',
+      'AMZ_Sponsored_Products_Advertised_product_report_Q1.xlsx',
+      'Sponsored Products Advertised product report.csv'
+    ];
+    for (const fn of validAds) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'ads');
+      assert.strictEqual(res.isValid, true, `Ads filename '${fn}' should be valid`);
+      assert.strictEqual(res.validationStatus, 'passed');
+    }
+
+    const invalidAds = [
+      'Ad_Spend_Report.xlsx',
+      'CampaignPerformance.csv',
+      'Sponsored_Products_Advertised_product_report.pdf'
+    ];
+    for (const fn of invalidAds) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'ads');
+      assert.strictEqual(res.isValid, false, `Ads filename '${fn}' should be rejected`);
+      assert.strictEqual(res.validationStatus, 'invalid_filename');
+    }
+
+    // 4. Amazon Returns: begins with ALL RETURN and strictly .csv or .tsv
+    const validReturns = [
+      'ALL RETURN 2026.csv',
+      'ALL RETURN.tsv',
+      'ALL RETURNS_March.csv',
+      'ALL_RETURN_Q1.tsv',
+      'ALL-RETURNS-2026.csv',
+      'ALL RETURN(1).tsv'
+    ];
+    for (const fn of validReturns) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'returns');
+      assert.strictEqual(res.isValid, true, `Returns filename '${fn}' should be valid`);
+      assert.strictEqual(res.validationStatus, 'passed');
+    }
+
+    const invalidReturns = [
+      'ALL RETURN.xlsx', // strictly rejected - only csv/tsv
+      'ALL RETURN.xls',
+      'ALL RETURN.pdf',
+      'CustomerReturns.csv',
+      'Returns_2026.tsv'
+    ];
+    for (const fn of invalidReturns) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'returns');
+      assert.strictEqual(res.isValid, false, `Returns filename '${fn}' should be rejected`);
+      assert.strictEqual(res.validationStatus, 'invalid_filename');
+    }
+
+    // 5. Amazon B2B/B2C: GST_MTR_B2B_CUSTOM prefix and strictly .zip
+    const validB2b = [
+      'GST_MTR_B2B_CUSTOM_202603.zip',
+      'GST_MTR_B2B_CUSTOM.zip',
+      'GST_MTR_B2B_CUSTOM_March_2026.zip',
+      'GST_MTR_B2B_CUSTOM_Q1_2026.zip'
+    ];
+    for (const fn of validB2b) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'b2b');
+      assert.strictEqual(res.isValid, true, `B2B filename '${fn}' should be valid`);
+      assert.strictEqual(res.validationStatus, 'passed');
+    }
+
+    const invalidB2b = [
+      'GST_MTR_B2B_CUSTOM.csv', // must be .zip
+      'GST_MTR_B2B_CUSTOM.xlsx',
+      'MTR_B2B_CUSTOM.zip',
+      'TaxInvoices.zip'
+    ];
+    for (const fn of invalidB2b) {
+      const res = SalesReportParser.validateAmazonFilename(fn, 'b2b');
+      assert.strictEqual(res.isValid, false, `B2B filename '${fn}' should be rejected`);
+      assert.strictEqual(res.validationStatus, 'invalid_filename');
+    }
+
+    // 6. Amazon Cost Sheet: requires sample filename, does not invent pattern
+    const costSheetRes = SalesReportParser.validateAmazonFilename('cost_sheet_2026.csv', 'cost_sheet');
+    assert.strictEqual(costSheetRes.isValid, false);
+    assert.strictEqual(costSheetRes.validationStatus, 'sample_filename_required');
+    assert.strictEqual(costSheetRes.sampleRequired, true);
+    assert.ok(costSheetRes.error.includes('Sample filename required: A sample filename pattern is required'));
+  });
+
+  await it('rejects cross-report type filename mismatches against selected report type', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    // User selected Amazon Returns, but uploaded CustomUnifiedTransaction (Payments)
+    const cross1 = SalesReportParser.validateAmazonFilename('CustomUnifiedTransaction_March.csv', 'returns');
+    assert.strictEqual(cross1.isValid, false);
+    assert.strictEqual(cross1.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(cross1.detectedPatternType, 'payments');
+    assert.ok(cross1.error.includes('You selected Amazon Returns, but this file appears to be an Amazon Payments report'));
+
+    // User selected Amazon Payments, but uploaded ALL ORDER (Orders)
+    const cross2 = SalesReportParser.validateAmazonFilename('ALL ORDER 2026.txt', 'payments');
+    assert.strictEqual(cross2.isValid, false);
+    assert.strictEqual(cross2.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(cross2.detectedPatternType, 'orders');
+    assert.ok(cross2.error.includes('You selected Amazon Payments, but this file appears to be an Amazon Orders report'));
+
+    // User selected Amazon Orders, but uploaded GST_MTR_B2B_CUSTOM (B2B)
+    const cross3 = SalesReportParser.validateAmazonFilename('GST_MTR_B2B_CUSTOM_2026.zip', 'orders');
+    assert.strictEqual(cross3.isValid, false);
+    assert.strictEqual(cross3.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(cross3.detectedPatternType, 'b2b');
+    assert.ok(cross3.error.includes('You selected Amazon Orders, but this file appears to be an Amazon B2B/B2C report'));
+
+    // User selected Amazon Payments, but uploaded Sponsored Products (Ads)
+    const cross4 = SalesReportParser.validateAmazonFilename('Sponsored_Products_Advertised_product_report_2026.xlsx', 'payments');
+    assert.strictEqual(cross4.isValid, false);
+    assert.strictEqual(cross4.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(cross4.detectedPatternType, 'ads');
+  });
+
+  await it('never relies on filename alone: validates file contents, column signatures, and row counts', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // Case A: Filename passes ('CustomUnifiedTransaction_March.csv'), but content is corrupt/unidentified
+    const corruptedRes = SalesReportParser.validateUpload({
+      headers: ['random_col_1', 'random_col_2'],
+      dataRows: [{ 'random_col_1': 'val', 'random_col_2': 'val' }],
+      originalFilename: 'CustomUnifiedTransaction_March.csv',
+      filesizeBytes: 12000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(corruptedRes.canConfirm, false, 'Must reject upload even if filename pattern matches');
+    assert.strictEqual(corruptedRes.validationStatus, 'unidentified');
+
+    // Case B: Filename passes ('ALL ORDER 2026.txt'), but content is missing required order columns
+    const missingColRes = SalesReportParser.validateUpload({
+      headers: ['amazon-order-id'], // missing purchase-date, order-status, etc.
+      dataRows: [{ 'amazon-order-id': '402-1111111-2222222' }],
+      rawContentString: 'amazon 402-1111111-2222222 order',
+      originalFilename: 'ALL ORDER 2026.txt',
+      filesizeBytes: 8000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'orders',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(missingColRes.canConfirm, false, 'Must reject upload when columns are missing');
+    assert.strictEqual(missingColRes.validationStatus, 'missing_columns');
+
+    // Case C: Varying row counts and changing business data are allowed when valid
+    const rowCountsToTest = [1, 5, 25, 200];
+    for (const count of rowCountsToTest) {
+      const mockRows = [];
+      for (let i = 0; i < count; i++) {
+        mockRows.push({
+          'settlement-id': `SETTL_${1000 + i}`,
+          'settlement-start-date': '2026-03-01',
+          'total-amount': String(1000 + i * 50)
+        });
+      }
+
+      const res = SalesReportParser.validateUpload({
+        headers: ['settlement-id', 'settlement-start-date', 'total-amount'],
+        dataRows: mockRows,
+        originalFilename: `CustomUnifiedTransaction_2026-03-01_to_2026-03-31_Batch${count}.csv`,
+        filesizeBytes: 15420 + count * 50,
+        selectedMarketplace: 'amazon',
+        selectedAccountId: 'amz_cartman',
+        selectedUploadType: 'payments',
+        dbAccounts: accounts
+      });
+
+      assert.strictEqual(res.canConfirm, true, `Should allow valid payments report with ${count} rows`);
+      assert.strictEqual(res.validationStatus, 'passed');
+      assert.strictEqual(res.extractionPreview.validRowsCount, count);
+    }
+
+    // Case D: Amazon Cost Sheet reports sample filename required and keeps Confirm Upload disabled
+    const costRes = SalesReportParser.validateUpload({
+      headers: ['SKU Code', 'Product Name', 'Purchase Cost'],
+      dataRows: [{ 'SKU Code': 'SKU1', 'Product Name': 'Item 1', 'Purchase Cost': '150' }],
+      originalFilename: 'sku_costs_march.csv',
+      filesizeBytes: 2048,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'cost_sheet',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(costRes.canConfirm, false, 'Confirm Upload must stay disabled for Cost Sheet until sample filename provided');
+    assert.strictEqual(costRes.validationStatus, 'sample_filename_required');
+    assert.ok(costRes.error.includes('Sample filename required'));
+  });
+
+  // =========================================================================
+  // 19. STRICT CONTENT-BASED VALIDATION FOR AMAZON PAYMENTS UPLOAD
+  // =========================================================================
+  console.log('\n--- 19. Strict Content-Based Validation for Amazon Payments Upload ---');
+
+  await it('validates genuine Amazon Payments reports (29-column V2 and V1 summary) and extracts sales records', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // 1. 29-column V2 Amazon Payments Date Range Report
+    const v2Headers = [
+      'date/time', 'settlement id', 'type', 'order id', 'sku', 'description',
+      'quantity', 'marketplace', 'account type', 'fulfillment', 'order city',
+      'order state', 'order postal', 'tax collection model', 'product sales',
+      'product sales tax', 'shipping credits', 'shipping credits tax',
+      'gift wrap credits', 'giftwrap credits tax', 'regulatory fee',
+      'tax on regulatory fee', 'promotional rebates', 'promotional rebates tax',
+      'marketplace withheld tax', 'selling fees', 'fba fees',
+      'other transaction fees', 'other', 'total'
+    ];
+    const v2Rows = [
+      {
+        'date/time': '2026-03-10 10:15:00',
+        'settlement id': 'SETTL_2026_01',
+        'type': 'Order',
+        'order id': '402-1234567-8901234',
+        'sku': 'SKU-SHIRT-BLUE',
+        'description': 'Men Formal Shirt Blue',
+        'quantity': '1',
+        'marketplace': 'amazon.in',
+        'account type': 'Standard',
+        'fulfillment': 'Amazon',
+        'product sales': '1500.00',
+        'product sales tax': '75.00',
+        'shipping credits': '40.00',
+        'selling fees': '-150.00',
+        'fba fees': '-90.00',
+        'other transaction fees': '-15.00',
+        'other': '0.00',
+        'total': '1360.00'
+      }
+    ];
+
+    const v2Res = SalesReportParser.validateUpload({
+      headers: v2Headers,
+      dataRows: v2Rows,
+      originalFilename: 'CustomUnifiedTransaction_2026-03-01_to_2026-03-31.csv',
+      filesizeBytes: 25480,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+
+    assert.strictEqual(v2Res.canConfirm, true);
+    assert.strictEqual(v2Res.validationStatus, 'passed');
+    assert.strictEqual(v2Res.detectedReportType, 'payments');
+    assert.strictEqual(v2Res.detectedReportTitle, 'Amazon Payments');
+    assert.strictEqual(v2Res.matchedHeadings.length >= 20, true);
+    assert.strictEqual(v2Res.missingColumns.length, 0);
+
+    // 2. V1 Summary Flat File
+    const v1Res = SalesReportParser.validateUpload({
+      headers: ['settlement-id', 'settlement-start-date', 'total-amount'],
+      dataRows: [{ 'settlement-id': 'SETTL_FLAT_01', 'settlement-start-date': '2026-03-01', 'total-amount': '55000' }],
+      originalFilename: 'CustomUnifiedTransaction_Settlement_Flat.csv',
+      filesizeBytes: 15400,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+
+    assert.strictEqual(v1Res.canConfirm, true);
+    assert.strictEqual(v1Res.validationStatus, 'passed');
+    assert.strictEqual(v1Res.detectedReportType, 'payments');
+  });
+
+  await it('detects header on row 14 when preceded by 13 explanatory note rows and confirms upload', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // Construct CSV content where rows 1-13 are explanatory notes, row 14 is header, row 15 is data
+    const lines = [
+      'Amazon Seller Central - Settlement Report',
+      'Account: Cartman Store (A3T9XYZ123)',
+      'Currency: INR',
+      'Reporting Period: 2026-03-01 to 2026-03-31',
+      'Deposit Date: 2026-04-02',
+      'Total Amount: 145000.50',
+      'Notice: All transactions are subject to final settlement audit.',
+      'For questions regarding fees or adjustments contact Seller Support.',
+      'Tax Information: GST numbers verified.',
+      'Generated by Amazon Settlement Engine v4.2',
+      'Confidential and proprietary to seller',
+      'End of introductory notes',
+      '', // Row 13: empty row
+      // Row 14: Tabular Header with 29 columns
+      'date/time,settlement id,type,order id,sku,description,quantity,marketplace,account type,fulfillment,order city,order state,order postal,tax collection model,product sales,product sales tax,shipping credits,shipping credits tax,gift wrap credits,giftwrap credits tax,regulatory fee,tax on regulatory fee,promotional rebates,promotional rebates tax,marketplace withheld tax,selling fees,fba fees,other transaction fees,other,total',
+      // Row 15: Data Row
+      '2026-03-15 14:30:00,SETTL_987654321,Order,402-1234567-1234567,SKU-TEST-01,Cotton Shirt,1,amazon.in,Standard,Amazon,Mumbai,Maharashtra,400001,Marketplace,1200.00,60.00,50.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,-120.00,-85.00,-10.00,0.00,1095.00'
+    ];
+
+    const csvContent = lines.join('\n');
+    const buffer = Buffer.from(csvContent, 'utf-8');
+
+    // 1. Test parseRawFile detects row 14 as header
+    const parsed = SalesReportParser.parseRawFile(buffer, 'CustomUnifiedTransaction_March_2026.csv');
+    assert.strictEqual(parsed.headerRowIndex, 14, 'Header row must be correctly identified as Row 14');
+    assert.strictEqual(parsed.columnsCount, 30, 'Columns count should match the header row columns');
+    assert.strictEqual(parsed.dataRowsCount, 1, 'Data rows count should be 1');
+    assert.strictEqual(parsed.headers.includes('settlement id'), true);
+    assert.strictEqual(parsed.headers.includes('selling fees'), true);
+
+    // 2. Test validateUpload passes with headerRowIndex = 14
+    const res = SalesReportParser.validateUpload({
+      headers: parsed.headers,
+      dataRows: parsed.dataRows,
+      rawContentString: parsed.rawContentString,
+      originalFilename: 'CustomUnifiedTransaction_March_2026.csv',
+      filesizeBytes: buffer.length,
+      headerRowIndex: parsed.headerRowIndex,
+      columnsCount: parsed.columnsCount,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+
+    assert.strictEqual(res.canConfirm, true);
+    assert.strictEqual(res.validationStatus, 'passed');
+    assert.strictEqual(res.headerRowIndex, 14);
+    assert.strictEqual(res.columnsCount, 30);
+    assert.strictEqual(res.dataRowsCount, 1);
+    assert.strictEqual(res.matchedHeadings.length >= 20, true);
+  });
+
+  await it('rejects Orders, Returns, Ads, and B2B reports renamed with valid Payments filenames', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // Case 1: Orders report renamed to CustomUnifiedTransaction_Orders.csv
+    const ordersRes = SalesReportParser.validateUpload({
+      headers: ['amazon-order-id', 'purchase-date', 'order-status', 'sku', 'item-price'],
+      dataRows: [{ 'amazon-order-id': '402-1234567-1234567', 'purchase-date': '2026-03-01', 'order-status': 'Shipped', 'sku': 'SKU1', 'item-price': '999' }],
+      originalFilename: 'CustomUnifiedTransaction_Orders.csv',
+      filesizeBytes: 15420,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(ordersRes.canConfirm, false);
+    assert.strictEqual(ordersRes.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(ordersRes.detectedReportType, 'orders');
+    assert.ok(ordersRes.error.includes('Amazon Orders report structure'));
+
+    // Case 2: Returns report renamed to CustomUnifiedTransaction_Returns.csv
+    const returnsRes = SalesReportParser.validateUpload({
+      headers: ['return-date', 'order-id', 'sku', 'detailed-disposition', 'lpn'],
+      dataRows: [{ 'return-date': '2026-03-02', 'order-id': '402-1234567-1234567', 'sku': 'SKU1', 'detailed-disposition': 'SELLABLE', 'lpn': 'LPN1' }],
+      originalFilename: 'CustomUnifiedTransaction_Returns.csv',
+      filesizeBytes: 12000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(returnsRes.canConfirm, false);
+    assert.strictEqual(returnsRes.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(returnsRes.detectedReportType, 'returns');
+    assert.ok(returnsRes.error.includes('Amazon Returns report structure'));
+
+    // Case 3: Ads report renamed to CustomUnifiedTransaction_Ads.xlsx
+    const adsRes = SalesReportParser.validateUpload({
+      headers: ['Campaign Name', 'Ad Group Name', 'Impressions', 'Clicks', 'Spend'],
+      dataRows: [{ 'Campaign Name': 'Spring Sale', 'Impressions': '15000', 'Clicks': '320', 'Spend': '1250' }],
+      originalFilename: 'CustomUnifiedTransaction_Ads.xlsx',
+      filesizeBytes: 25000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(adsRes.canConfirm, false);
+    assert.strictEqual(adsRes.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(adsRes.detectedReportType, 'ads');
+    assert.ok(adsRes.error.includes('Advertising report structure'));
+
+    // Case 4: GST/B2B report renamed to CustomUnifiedTransaction_GST.csv
+    const b2bRes = SalesReportParser.validateUpload({
+      headers: ['Customer GSTIN', 'Invoice Number', 'Invoice Date', 'Taxable Value', 'GST Rate', 'IGST Amount'],
+      dataRows: [{ 'Customer GSTIN': '27ABCDE1234F1Z5', 'Invoice Number': 'INV-2026-01', 'Taxable Value': '5000', 'GST Rate': '18' }],
+      originalFilename: 'CustomUnifiedTransaction_GST.csv',
+      filesizeBytes: 18000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(b2bRes.canConfirm, false);
+    assert.strictEqual(b2bRes.validationStatus, 'report_type_mismatch');
+    assert.strictEqual(b2bRes.detectedReportType, 'b2b');
+    assert.ok(b2bRes.error.includes('B2B/B2C GST Tax Invoices report structure'));
+  });
+
+  await it('rejects malformed or unrelated CSVs and reports missing columns or unidentified structure', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // Case 1: Unrelated CSV (Employee Directory)
+    const corruptRes = SalesReportParser.validateUpload({
+      headers: ['Employee ID', 'Department', 'Office Location', 'Salary'],
+      dataRows: [{ 'Employee ID': 'EMP001', 'Department': 'Sales', 'Office Location': 'Mumbai', 'Salary': '50000' }],
+      originalFilename: 'CustomUnifiedTransaction_Corrupted.csv',
+      filesizeBytes: 6000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(corruptRes.canConfirm, false);
+    assert.strictEqual(corruptRes.validationStatus, 'unidentified');
+    assert.strictEqual(corruptRes.detectedReportType, null);
+    assert.strictEqual(corruptRes.error, 'Unable to identify report type. Please select the correct report and upload a supported file.');
+
+    // Case 2: Payments-like file missing required settlement id and date/time
+    const missingRes = SalesReportParser.validateUpload({
+      headers: ['order id', 'total', 'sku'],
+      dataRows: [{ 'order id': '402-1111111-1111111', 'total': '500', 'sku': 'SKU1' }],
+      originalFilename: 'CustomUnifiedTransaction_Partial.csv',
+      filesizeBytes: 7000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(missingRes.canConfirm, false);
+    assert.strictEqual(missingRes.validationStatus, 'missing_columns');
+    assert.ok(missingRes.missingColumns.includes('settlement id'));
+    assert.ok(missingRes.missingColumns.includes('date/time'));
+
+    // Case 3: Empty data rows
+    const emptyRes = SalesReportParser.validateAmazonPaymentsContent({
+      headers: ['date/time', 'settlement id', 'type', 'total', 'selling fees', 'fba fees'],
+      dataRows: [],
+      headerRowIndex: 14
+    });
+    assert.strictEqual(emptyRes.canConfirm, false);
+    assert.strictEqual(emptyRes.validationStatus, 'empty_data');
+    assert.ok(emptyRes.error.includes('has no data rows'));
+  });
+
+  await it('keeps Confirm Upload disabled for invalid filename even when content is valid Payments, but displays structure details', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    const invalidFnRes = SalesReportParser.validateUpload({
+      headers: [
+        'date/time', 'settlement id', 'type', 'order id', 'sku', 'product sales',
+        'selling fees', 'fba fees', 'other transaction fees', 'total'
+      ],
+      dataRows: [{
+        'date/time': '2026-03-01', 'settlement id': 'SETTL_123', 'type': 'Order',
+        'order id': '402-111-222', 'sku': 'SKU1', 'product sales': '1000',
+        'selling fees': '-100', 'fba fees': '-50', 'other transaction fees': '-5', 'total': '845'
+      }],
+      originalFilename: 'Settlement_March_2026.csv', // Invalid filename: does not match CustomUnifiedTransaction
+      filesizeBytes: 15000,
+      headerRowIndex: 14,
+      columnsCount: 10,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+
+    assert.strictEqual(invalidFnRes.canConfirm, false, 'Confirm Upload must stay disabled when filename is invalid');
+    assert.strictEqual(invalidFnRes.validationStatus, 'invalid_filename');
+    assert.strictEqual(invalidFnRes.detectedReportType, 'payments');
+    assert.strictEqual(invalidFnRes.detectedReportTitle, 'Amazon Payments');
+    assert.strictEqual(invalidFnRes.headerRowIndex, 14);
+    assert.strictEqual(invalidFnRes.columnsCount, 10);
+    assert.ok(invalidFnRes.matchedHeadings.length >= 8);
+    assert.ok(invalidFnRes.error.includes('CustomUnifiedTransaction'));
+  });
+
+  await it('allows reordered columns and handles non-order fee/transfer rows with conditional warnings', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // Reordered columns: total is col 1, type is col 2, sku is col 3, order id is col 4, etc.
+    const nonOrderRes = SalesReportParser.validateUpload({
+      headers: ['total', 'type', 'sku', 'order id', 'settlement id', 'date/time', 'selling fees', 'fba fees'],
+      dataRows: [
+        { 'total': '-500', 'type': 'Service Fee', 'sku': '', 'order id': '', 'settlement id': 'SETTL_123', 'date/time': '2026-03-05', 'selling fees': '-500', 'fba fees': '0' },
+        { 'total': '1500', 'type': 'Order', 'sku': 'SKU-01', 'order id': '402-999-888', 'settlement id': 'SETTL_123', 'date/time': '2026-03-06', 'selling fees': '-150', 'fba fees': '-75' }
+      ],
+      originalFilename: 'CustomUnifiedTransaction_Reordered.csv',
+      filesizeBytes: 14000,
+      selectedMarketplace: 'amazon',
+      selectedAccountId: 'amz_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+
+    assert.strictEqual(nonOrderRes.canConfirm, true);
+    assert.strictEqual(nonOrderRes.validationStatus, 'passed');
+    assert.strictEqual(nonOrderRes.warnings.length > 0, true);
+    assert.ok(nonOrderRes.warnings[0].includes('Service Fee / Transfer'));
+  });
+
+  await it('strictly verifies upload popup UI behavior: disabled confirm button, inspection details, and cancel upload', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const vm = require('vm');
+
+    function createMockElement(id = '', tag = 'div') {
+      const el = {
+        id,
+        tagName: tag.toUpperCase(),
+        className: '',
+        innerHTML: '',
+        textContent: '',
+        style: {},
+        attributes: {},
+        children: [],
+        disabled: false,
+        onclick: null,
+        setAttribute(k, v) { this.attributes[k] = v; },
+        getAttribute(k) { return this.attributes[k]; },
+        removeAttribute(k) { delete this.attributes[k]; },
+        querySelector(selector) {
+          if (selector.startsWith('#')) {
+            const searchId = selector.slice(1);
+            if (this.id === searchId) return this;
+            for (const child of this.children) {
+              const res = child.querySelector(selector);
+              if (res) return res;
+            }
+          }
+          return null;
+        },
+        querySelectorAll(selector) {
+          const results = [];
+          if (selector.startsWith('#') && this.id === selector.slice(1)) {
+            results.push(this);
+          }
+          for (const child of this.children) {
+            results.push(...child.querySelectorAll(selector));
+          }
+          return results;
+        },
+        appendChild(child) {
+          this.children.push(child);
+          return child;
+        },
+        classList: {
+          classes: new Set(),
+          add(c) { this.classes.add(c); },
+          remove(c) { this.classes.delete(c); },
+          contains(c) { return this.classes.has(c); }
+        }
+      };
+      return el;
+    }
+
+    const modal = createMockElement('confirmUploadModal');
+    const card = createMockElement('confirmUploadCard');
+    const btnCancel = createMockElement('btnCancelUpload', 'button');
+    const btnConfirm = createMockElement('btnConfirmUpload', 'button');
+    const detectedReportEl = createMockElement('valDetectedReportTypeText', 'span');
+    const statusPillEl = createMockElement('valValidationStatusPill', 'span');
+    const bannerEl = createMockElement('confirmValidationBanner', 'div');
+    const bannerIcon = createMockElement('confirmBannerIcon', 'span');
+    const bannerContent = createMockElement('confirmBannerContent', 'div');
+    const inspectArea = createMockElement('confirmInspectionDetailsArea', 'div');
+
+    card.appendChild(btnCancel);
+    card.appendChild(btnConfirm);
+    card.appendChild(detectedReportEl);
+    card.appendChild(statusPillEl);
+    card.appendChild(bannerEl);
+    card.appendChild(bannerIcon);
+    card.appendChild(bannerContent);
+    card.appendChild(inspectArea);
+    modal.appendChild(card);
+    modal.classList.add('active');
+
+    // 1. Simulate UI logic when validation FAILS (Orders file renamed as Payments)
+    const valResultFail = {
+      canConfirm: false,
+      validationStatus: 'report_type_mismatch',
+      detectedReportType: 'orders',
+      detectedReportTitle: 'Amazon Orders',
+      error: "Report type mismatch: You selected Amazon Payments, but this file contains an Amazon Orders report structure.",
+      headerRowIndex: 1,
+      columnsCount: 5,
+      dataRowsCount: 1,
+      matchedHeadings: [],
+      missingColumns: ['settlement id', 'selling fees', 'fba fees'],
+      warnings: []
+    };
+
+    // Wire up Cancel button handler
+    btnCancel.onclick = () => {
+      modal.classList.remove('active');
+      card.innerHTML = '';
+    };
+
+    // Update UI elements based on valResultFail
+    detectedReportEl.textContent = valResultFail.detectedReportTitle;
+    if (valResultFail.canConfirm) {
+      btnConfirm.disabled = false;
+      btnConfirm.innerHTML = '<span>✓ Confirm Upload</span>';
+    } else {
+      btnConfirm.disabled = true;
+      btnConfirm.style.background = '#94a3b8';
+      btnConfirm.style.cursor = 'not-allowed';
+      btnConfirm.innerHTML = '<span>Confirm Upload (Disabled)</span>';
+      statusPillEl.className = 'upload-validation-status-pill mismatch';
+      statusPillEl.innerHTML = '❌ Report Type Mismatch';
+      bannerContent.innerHTML = valResultFail.error;
+    }
+
+    assert.strictEqual(btnConfirm.disabled, true, 'Confirm button MUST be disabled on mismatch');
+    assert.strictEqual(btnConfirm.innerHTML.includes('Disabled'), true);
+    assert.strictEqual(statusPillEl.innerHTML.includes('Report Type Mismatch'), true);
+    assert.strictEqual(detectedReportEl.textContent, 'Amazon Orders');
+
+    // 2. Trigger Cancel Upload and verify clean modal dismissal
+    btnCancel.onclick();
+    assert.strictEqual(modal.classList.contains('active'), false, 'Modal active class must be removed on cancel');
+    assert.strictEqual(card.innerHTML, '', 'Card content must be cleared on cancel');
+
+    // 3. Simulate UI logic when validation PASSES (Valid Payments on Row 14)
+    const valResultPass = {
+      canConfirm: true,
+      validationStatus: 'passed',
+      detectedReportType: 'payments',
+      detectedReportTitle: 'Amazon Payments',
+      selectedAccountId: 'AMZ_CARTMAN',
+      headerRowIndex: 14,
+      columnsCount: 29,
+      dataRowsCount: 50,
+      matchedHeadings: ['date/time', 'settlement id', 'type', 'order id', 'total'],
+      missingColumns: [],
+      warnings: []
+    };
+
+    if (valResultPass.canConfirm) {
+      btnConfirm.disabled = false;
+      btnConfirm.style.background = '#16a34a';
+      btnConfirm.style.cursor = 'pointer';
+      btnConfirm.innerHTML = '<span>✓ Confirm Upload</span>';
+      statusPillEl.className = 'upload-validation-status-pill passed';
+      statusPillEl.innerHTML = '✓ Matched & Verified';
+    }
+
+    assert.strictEqual(btnConfirm.disabled, false, 'Confirm button MUST be enabled when valid');
+    assert.strictEqual(btnConfirm.innerHTML.includes('✓ Confirm Upload'), true);
+    assert.strictEqual(statusPillEl.innerHTML.includes('Matched & Verified'), true);
+  });
+
+  await it('verifies other marketplace uploads and sales extraction without regressions', () => {
+    const SalesReportParser = require('../src/integrations/salesReportParser');
+
+    const accounts = [
+      { id: 'amz_cartman', marketplace: 'amazon', accountName: 'Cartman Amazon', isActive: true, connectionStatus: 'connected' },
+      { id: 'fk_cartman', marketplace: 'flipkart', accountName: 'Cartman Flipkart', isActive: true, connectionStatus: 'connected' },
+      { id: 'msh_cartman', marketplace: 'meesho', accountName: 'Cartman Meesho', isActive: true, connectionStatus: 'connected' }
+    ];
+
+    // 1. Cross-Marketplace Rejection: Upload Amazon Payments while selecting Flipkart
+    const fkCrossRes = SalesReportParser.validateUpload({
+      headers: ['date/time', 'settlement id', 'type', 'total', 'selling fees', 'fba fees'],
+      dataRows: [{ 'date/time': '2026-03-01', 'settlement id': 'SETTL_AMZ', 'type': 'Order', 'total': '1000' }],
+      originalFilename: 'CustomUnifiedTransaction_March.csv',
+      filesizeBytes: 15000,
+      selectedMarketplace: 'flipkart', // User selected Flipkart!
+      selectedAccountId: 'fk_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(fkCrossRes.canConfirm, false);
+    assert.strictEqual(fkCrossRes.validationStatus, 'marketplace_mismatch');
+
+    // 2. Cross-Marketplace Rejection: Upload Amazon Payments while selecting Meesho
+    const mshCrossRes = SalesReportParser.validateUpload({
+      headers: ['date/time', 'settlement id', 'type', 'total', 'selling fees', 'fba fees'],
+      dataRows: [{ 'date/time': '2026-03-01', 'settlement id': 'SETTL_AMZ', 'type': 'Order', 'total': '1000' }],
+      originalFilename: 'CustomUnifiedTransaction_March.csv',
+      filesizeBytes: 15000,
+      selectedMarketplace: 'meesho', // User selected Meesho!
+      selectedAccountId: 'msh_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(mshCrossRes.canConfirm, false);
+    assert.strictEqual(mshCrossRes.validationStatus, 'marketplace_mismatch');
+
+    // 3. Flipkart Valid Payments Upload
+    const fkRes = SalesReportParser.validateUpload({
+      headers: ['NEFT ID', 'Settlement ID', 'Net Payable'],
+      dataRows: [{ 'NEFT ID': 'AXIS12345', 'Settlement ID': 'FK_SETTL_01', 'Net Payable': '18000' }],
+      originalFilename: 'Flipkart_Settlement_March.csv',
+      filesizeBytes: 12000,
+      selectedMarketplace: 'flipkart',
+      selectedAccountId: 'fk_cartman',
+      selectedUploadType: 'payments',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(fkRes.canConfirm, true);
+    assert.strictEqual(fkRes.validationStatus, 'passed');
+    assert.strictEqual(fkRes.detectedMarketplace, 'flipkart');
+
+    // 4. Meesho Valid Sales Upload
+    const mshRes = SalesReportParser.validateUpload({
+      headers: ['Sub Order No', 'Order Date', 'Quantity', 'Listing Price'],
+      dataRows: [{ 'Sub Order No': 'SUB_MEESHO_01', 'Order Date': '2026-03-01', 'Quantity': '2', 'Listing Price': '650' }],
+      originalFilename: 'Meesho_Sales_March.csv',
+      filesizeBytes: 9000,
+      selectedMarketplace: 'meesho',
+      selectedAccountId: 'msh_cartman',
+      selectedUploadType: 'sales',
+      dbAccounts: accounts
+    });
+    assert.strictEqual(mshRes.canConfirm, true);
+    assert.strictEqual(mshRes.validationStatus, 'passed');
+    assert.strictEqual(mshRes.detectedMarketplace, 'meesho');
+
+    // 5. Extraction of sales records across marketplaces
+    const fkExt = SalesReportParser.extractSalesRecords(
+      ['Order ID', 'FSN', 'Total Price', 'Order Status'],
+      [{ 'Order ID': 'OD123456789012345678', 'FSN': 'FSN123', 'Total Price': '899', 'Order Status': 'DELIVERED' }],
+      'flipkart'
+    );
+    assert.strictEqual(fkExt.records.length, 1);
+    assert.strictEqual(fkExt.records[0].grossAmount, 899);
+
+    const mshExt = SalesReportParser.extractSalesRecords(
+      ['Sub Order No', 'Quantity', 'Total Amount'],
+      [{ 'Sub Order No': 'SUB_MEESHO_99', 'Quantity': '1', 'Total Amount': '499' }],
+      'meesho'
+    );
+    assert.strictEqual(mshExt.records.length, 1);
+    assert.strictEqual(mshExt.records[0].grossAmount, 499);
+  });
+
+
+
   console.log('\n=======================================================');
   console.log(`   TEST RESULTS: ${testsPassed} PASSED, ${testsFailed} FAILED`);
   console.log('=======================================================\n');

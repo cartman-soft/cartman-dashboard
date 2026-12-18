@@ -188,9 +188,10 @@ class AccountRegistry {
     const validIds = new Set(REGISTERED_ACCOUNTS.map(a => a.id));
     const validPairs = new Set(REGISTERED_ACCOUNTS.map(a => `${a.marketplace.toLowerCase()}::${a.accountName.toLowerCase()}`));
 
-    // 1. Remove obsolete accounts that are not in the 14-account registry
+    // 1. Remove obsolete temporary accounts that are not in the 14-account registry
     const existing = db.find(TABLES.MARKETPLACE_ACCOUNTS);
     for (const acc of existing) {
+      if (acc.isCustom) continue; // Always preserve user-added accounts
       const pair = `${(acc.marketplace || '').toLowerCase()}::${(acc.accountName || '').toLowerCase()}`;
       if (!validIds.has(acc.id) && !validPairs.has(pair)) {
         db.delete(TABLES.MARKETPLACE_ACCOUNTS, acc.id);
@@ -210,7 +211,9 @@ class AccountRegistry {
           accountName: reg.accountName,
           sellerId: existingRecord.sellerId || reg.sellerId,
           isVerified: existingRecord.isVerified || reg.isVerified,
-          connectionStatus: reg.connectionStatus || 'connected',
+          connectionStatus: existingRecord.connectionStatus || reg.connectionStatus || 'connected',
+          isActive: existingRecord.isActive !== undefined ? existingRecord.isActive : (existingRecord.connectionStatus !== 'disabled'),
+          deactivatedAt: existingRecord.deactivatedAt || null,
           isDemo: false
         });
       } else {

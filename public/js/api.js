@@ -18,7 +18,8 @@ const API = {
   async request(endpoint, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
     const isAuthEndpoint = typeof endpoint === 'string' && endpoint.startsWith('/api/auth');
-    if (!isAuthEndpoint && window.isDemoMode && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
+    const isValidateEndpoint = typeof endpoint === 'string' && endpoint === '/api/sales-report/validate';
+    if (!isAuthEndpoint && !isValidateEndpoint && window.isDemoMode && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
       this.toast('Disabled in Public Demo: File uploads, imports, account edits, and data-changing actions are locked in demo mode.', 'error');
       throw new Error('Disabled in Public Demo: File uploads, imports, account edits, and data-changing actions are locked in demo mode.');
     }
@@ -61,6 +62,46 @@ const API = {
     } catch (err) {
       console.error(`[API Error] ${endpoint}:`, err.message);
       throw err;
+    }
+  },
+
+  async download(endpoint, fallbackFilename = 'export.xlsx') {
+    const headers = {};
+    const token = this.getToken();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    try {
+      const response = await fetch(endpoint, { headers });
+      if (response.status === 401) {
+        this.setToken(null);
+        if (window.AppState) window.AppState.setUser(null);
+        if (window.CartmanInstance && typeof window.CartmanInstance.showLoginModal === 'function') {
+          window.CartmanInstance.showLoginModal();
+        }
+        throw new Error('Authentication required. Please log in.');
+      }
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || `Export failed (HTTP ${response.status})`);
+      }
+
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="?([^"]+)"?/i);
+      const filename = match ? match[1] : fallbackFilename;
+
+      const blob = await response.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (err) {
+      this.toast(err.message || 'Export download failed.', 'error');
     }
   },
 
@@ -126,9 +167,16 @@ const API = {
 
   // Accounts
   accounts: {
-    getAll: () => API.request('/api/accounts'),
+    getAll: (params = {}) => {
+      const q = new URLSearchParams(params).toString();
+      return API.request(`/api/accounts${q ? '?' + q : ''}`);
+    },
     create: (data) => API.request('/api/accounts', { method: 'POST', body: JSON.stringify(data) }),
     update: (id, data) => API.request(`/api/accounts/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    getDependencies: (id) => API.request(`/api/accounts/${id}/dependencies`),
+    deactivate: (id, reason = '') => API.request(`/api/accounts/${id}/deactivate`, { method: 'POST', body: JSON.stringify({ reason }) }),
+    activate: (id) => API.request(`/api/accounts/${id}/activate`, { method: 'POST' }),
+    remove: (id) => API.request(`/api/accounts/${id}`, { method: 'DELETE' }),
     sync: (id) => API.request(`/api/accounts/${id}/sync`, { method: 'POST' })
   },
 
@@ -192,7 +240,27 @@ const API = {
       const q = marketplace ? `?marketplace=${encodeURIComponent(marketplace)}` : '';
       return API.request(`/api/sales-report/accounts${q}`);
     },
+    getHistory: () => API.request('/api/sales-report/history'),
     preview: (formData) => API.request('/api/sales-report/preview', { method: 'POST', body: formData }),
+    validate: (formData) => API.request('/api/sales-report/validate', { method: 'POST', body: formData }),
     import: (formData) => API.request('/api/sales-report/import', { method: 'POST', body: formData })
+  },
+
+  // Stock & Inventory
+  stock: {
+    getOverview: () => API.request('/api/stock/overview'),
+    getProducts: (params = {}) => API.request(`/api/stock/products?${new URLSearchParams(params).toString()}`),
+    getProduct: (id) => API.request(`/api/stock/products/${id}`),
+    createProduct: (data) => API.request('/api/stock/products', { method: 'POST', body: JSON.stringify(data) }),
+    updateProduct: (id, data) => API.request(`/api/stock/products/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+    recordMovement: (data) => API.request('/api/stock/movement', { method: 'POST', body: JSON.stringify(data) }),
+    getMovements: (params = {}) => API.request(`/api/stock/movements?${new URLSearchParams(params).toString()}`),
+    getLowStock: (params = {}) => API.request(`/api/stock/low-stock?${new URLSearchParams(params).toString()}`),
+    getExceptions: (params = {}) => API.request(`/api/stock/exceptions?${new URLSearchParams(params).toString()}`),
+    resolveException: (id, data) => API.request(`/api/stock/exceptions/${id}/resolve`, { method: 'POST', body: JSON.stringify(data) }),
+    getExportUrl: (type = 'products', format = 'xlsx') => `/api/stock/export?type=${type}&format=${format}`,
+    getAccountReports: (params = {}) => API.request(`/api/stock/account-reports?${new URLSearchParams(params).toString()}`),
+    getAccountReportDetails: (accountId, params = {}) => API.request(`/api/stock/account-reports/${accountId}?${new URLSearchParams(params).toString()}`),
+    getAccountReportExportUrl: (format = 'xlsx', params = {}) => `/api/stock/account-reports/export?format=${format}&${new URLSearchParams(params).toString()}`
   }
 };

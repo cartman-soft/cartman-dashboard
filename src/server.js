@@ -24,6 +24,7 @@ const userRoutes = require('./routes/userRoutes');
 const integrationRoutes = require('./routes/integrationRoutes');
 const firebaseRoutes = require('./routes/firebaseRoutes');
 const salesReportRoutes = require('./routes/salesReportRoutes');
+const stockRoutes = require('./routes/stockRoutes');
 
 const app = express();
 
@@ -57,6 +58,7 @@ app.use('/api/users', userRoutes);
 app.use('/api/integrations', integrationRoutes);
 app.use('/api/firebase', firebaseRoutes);
 app.use('/api/sales-report', salesReportRoutes);
+app.use('/api/stock', stockRoutes);
 
 // Health Check API
 app.get('/api/health', (req, res) => {

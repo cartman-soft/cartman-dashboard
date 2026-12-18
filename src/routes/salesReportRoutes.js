@@ -3,6 +3,7 @@ const router = express.Router();
 const multer = require('multer');
 const { requireAuth, requireRole, logAudit } = require('../auth/middleware');
 const SalesReportParser = require('../integrations/salesReportParser');
+const StockEngine = require('../stock/stockEngine');
 const { db, TABLES } = require('../db');
 
 const upload = multer({
@@ -72,6 +73,10 @@ router.get('/accounts', requireAuth, (req, res) => {
       const m = req.query.marketplace.toLowerCase().trim();
       accounts = accounts.filter(a => a.marketplace.toLowerCase() === m);
     }
+    // Filter out deactivated accounts from default active upload selector unless includeInactive === 'true'
+    if (req.query.includeInactive !== 'true') {
+      accounts = accounts.filter(a => a.connectionStatus !== 'disabled' && a.isActive !== false);
+    }
     const mapped = accounts.map(a => ({
       id: a.id,
       marketplace: a.marketplace,
@@ -79,6 +84,7 @@ router.get('/accounts', requireAuth, (req, res) => {
       sellerId: a.sellerId || null,
       isVerified: !!a.isVerified,
       connectionStatus: a.connectionStatus,
+      isActive: a.connectionStatus !== 'disabled' && a.isActive !== false,
       isDemo: a.isDemo
     }));
     res.json({ success: true, count: mapped.length, accounts: mapped });
@@ -101,6 +107,112 @@ router.get('/daily-summaries', requireAuth, (req, res) => {
     res.json({ success: true, count: summaries.length, summaries });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+const MarketplaceAdapters = require('../integrations/marketplaceAdapters');
+
+// Helper: Format bytes for display
+function formatBytes(bytes) {
+  if (!bytes || bytes === 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+}
+
+// 1c. Smart Report Detection & Validation for Confirmation Popup
+router.post('/validate', requireAuth, requireRole(['Admin', 'Accounts']), upload.single('reportFile'), (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, canConfirm: false, error: 'Please select a report file to inspect.' });
+    }
+
+    const originalFilename = req.file.originalname;
+    const buffer = req.file.buffer;
+    const filesizeBytes = req.file.size;
+    const { accountId, marketplace, uploadType } = req.body || {};
+
+    let parsed;
+    try {
+      parsed = SalesReportParser.parseRawFile(buffer, originalFilename);
+    } catch (parseErr) {
+      return res.json({
+        success: false,
+        canConfirm: false,
+        validationStatus: 'unreadable',
+        error: parseErr.message,
+        errors: [parseErr.message],
+        filename: originalFilename,
+        filesizeBytes,
+        formattedFilesize: formatBytes(filesizeBytes),
+        selectedMarketplace: marketplace || null,
+        selectedMarketplaceName: marketplace ? marketplace.toUpperCase() : null,
+        selectedAccountId: accountId || null,
+        selectedAccountName: accountId || null,
+        selectedUploadType: uploadType || null,
+        selectedUploadTitle: uploadType || null,
+        detectedMarketplace: null,
+        detectedMarketplaceName: null,
+        detectedReportType: null,
+        detectedReportTitle: 'Unable to identify report type',
+        missingColumns: []
+      });
+    }
+
+    const { headers, dataRows, rawContentString, headerRowIndex, columnsCount } = parsed;
+    const existingAccounts = db.find(TABLES.MARKETPLACE_ACCOUNTS);
+
+    const validation = SalesReportParser.validateUpload({
+      headers,
+      dataRows,
+      rawContentString,
+      originalFilename,
+      filesizeBytes,
+      headerRowIndex,
+      columnsCount,
+      selectedMarketplace: marketplace,
+      selectedAccountId: accountId,
+      selectedUploadType: uploadType,
+      dbAccounts: existingAccounts
+    });
+
+    // Check duplicate file checksum
+    const checksum = SalesReportParser.computeChecksum(buffer);
+    const importedList = getImportedChecksums();
+    const existingImport = importedList.find(item => item.checksum === checksum);
+
+    // If valid, also extract summary metrics for preview in popup
+    let extractionPreview = null;
+    if (validation.canConfirm) {
+      try {
+        const extraction = SalesReportParser.extractSalesRecords(headers, dataRows, validation.detectedMarketplace || marketplace || 'generic');
+        extractionPreview = {
+          isDailySummary: !!extraction.isDailySummary,
+          validRowsCount: extraction.validRowsCount || (extraction.records ? extraction.records.length : 0),
+          totalGrossSales: extraction.totalGrossSales !== undefined ? extraction.totalGrossSales : null,
+          totalB2bSales: extraction.totalB2bSales !== undefined ? extraction.totalB2bSales : null,
+          dateRange: extraction.dateRange || null
+        };
+      } catch (e) {
+        // Fallback preview
+      }
+    }
+
+    return res.json({
+      success: true,
+      ...validation,
+      checksum,
+      isDuplicateFile: !!existingImport,
+      duplicateInfo: existingImport || null,
+      extractionPreview
+    });
+  } catch (err) {
+    res.status(400).json({
+      success: false,
+      canConfirm: false,
+      error: err.message
+    });
   }
 });
 
@@ -150,6 +262,15 @@ router.post('/preview', requireAuth, requireRole(['Admin', 'Accounts']), upload.
         success: false,
         hasConflict: true,
         error: conflictCheck.reason
+      });
+    }
+
+    // Check if target account is deactivated
+    const targetCheckAcc = selectedAccount || detectedAccount;
+    if (targetCheckAcc && (targetCheckAcc.connectionStatus === 'disabled' || targetCheckAcc.isActive === false)) {
+      return res.status(400).json({
+        success: false,
+        error: `Target account "${targetCheckAcc.accountName}" is deactivated. Please reactivate the account under Accounts management before uploading new reports.`
       });
     }
 
@@ -248,11 +369,22 @@ router.post('/preview', requireAuth, requireRole(['Admin', 'Accounts']), upload.
 // 3. Confirm and Finalize Import of Sales Records
 router.post('/import', requireAuth, requireRole(['Admin', 'Accounts']), upload.single('reportFile'), (req, res) => {
   try {
+    const { accountId, marketplace } = req.body || {};
+    if (accountId) {
+      const targetAccount = db.findById(TABLES.MARKETPLACE_ACCOUNTS, accountId) ||
+                            db.findOne(TABLES.MARKETPLACE_ACCOUNTS, a => a.sellerId === accountId || a.id === accountId || ((marketplace || '').toLowerCase() === a.marketplace.toLowerCase() && a.accountName.toLowerCase() === accountId.toLowerCase()));
+      if (targetAccount && (targetAccount.connectionStatus === 'disabled' || targetAccount.isActive === false)) {
+        return res.status(400).json({
+          success: false,
+          error: `Target account "${targetAccount.accountName}" is deactivated. Please reactivate the account under Accounts management before uploading new reports.`
+        });
+      }
+    }
+
     if (!req.file) {
       return res.status(400).json({ success: false, error: 'Please select a report file to import.' });
     }
 
-    const { accountId, marketplace } = req.body;
     if (!accountId) {
       return res.status(400).json({
         success: false,
@@ -304,10 +436,143 @@ router.post('/import', requireAuth, requireRole(['Admin', 'Accounts']), upload.s
       });
     }
 
+    // Run smart report detection & validation if uploadType is specified
+    if (req.body.uploadType) {
+      const validation = SalesReportParser.validateUpload({
+        headers,
+        dataRows,
+        rawContentString,
+        originalFilename,
+        filesizeBytes: req.file.size,
+        selectedMarketplace: marketplace || targetAccount.marketplace,
+        selectedAccountId: accountId,
+        selectedUploadType: req.body.uploadType,
+        dbAccounts: existingAccounts
+      });
+      if (!validation.canConfirm) {
+        return res.status(400).json({
+          success: false,
+          error: validation.error
+        });
+      }
+    }
+
     const effectiveMarketplace = targetAccount.marketplace || detectedMarketplace || 'generic';
+
+    // Branch S: Payments / Settlement Ingestion
+    const isSettlement = (req.body.uploadType === 'payments') ||
+      headers.some(h => {
+        const lh = String(h || '').toLowerCase().trim();
+        return lh.includes('settlement-id') || lh.includes('settlement_id') || lh.includes('neft id') || lh.includes('bank reference no');
+      });
+
+    if (isSettlement && !SalesReportParser.isAmazonBusinessReport(headers)) {
+      const result = MarketplaceAdapters.ingestReportFile(
+        buffer,
+        originalFilename,
+        targetAccount.id,
+        effectiveMarketplace
+      );
+
+      const countIngested = result.settlementsIngested || result.ordersIngested || 0;
+      saveImportedChecksum({
+        checksum,
+        filename: originalFilename,
+        filesize: req.file.size,
+        accountId: targetAccount.id,
+        accountName: targetAccount.accountName,
+        marketplace: effectiveMarketplace,
+        reportCategory: 'settlement',
+        reportType: `${effectiveMarketplace.toUpperCase()} Payments`,
+        importedCount: countIngested,
+        skippedDuplicatesCount: 0,
+        importedAt: new Date().toISOString()
+      });
+
+      logAudit(req.user ? req.user.id : 'system', 'SALES_REPORT_IMPORTED', 'SETTLEMENTS', targetAccount.id, {
+        filename: originalFilename,
+        marketplace: effectiveMarketplace,
+        settlementsIngested: result.settlementsIngested,
+        ordersIngested: result.ordersIngested
+      });
+
+      return res.json({
+        success: true,
+        reportCategory: 'settlement',
+        message: `Successfully imported ${result.settlementsIngested || countIngested} settlement payment records for '${targetAccount.accountName}'.`,
+        importedCount: result.settlementsIngested || countIngested,
+        skippedDuplicatesCount: 0,
+        accountId: targetAccount.id,
+        accountName: targetAccount.accountName,
+        marketplace: effectiveMarketplace,
+        accountIdentityVerified: !!(detectedAccount && detectedAccount.id === targetAccount.id)
+      });
+    }
+
     const extraction = SalesReportParser.extractSalesRecords(headers, dataRows, effectiveMarketplace);
 
     const isIdentityVerified = !!(detectedAccount && detectedAccount.id === targetAccount.id);
+
+    // Branch R: Returns Report Import Pipeline
+    if (extraction.isReturnsReport) {
+      const returnItems = extraction.returns || [];
+      if (returnItems.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: extraction.validationError || 'No valid return records found in this file.'
+        });
+      }
+
+      const enrichedReturns = returnItems.map(item => ({
+        ...item,
+        accountId: targetAccount.id,
+        accountName: targetAccount.accountName,
+        marketplace: effectiveMarketplace,
+        targetAccountId: targetAccount.id,
+        targetAccountName: targetAccount.accountName,
+        targetMarketplace: effectiveMarketplace
+      }));
+
+      const stockResult = StockEngine.processReturnItems(enrichedReturns);
+
+      saveImportedChecksum({
+        checksum,
+        filename: originalFilename,
+        filesize: req.file.size,
+        accountId: targetAccount.id,
+        accountName: targetAccount.accountName,
+        marketplace: effectiveMarketplace,
+        reportCategory: 'returns',
+        reportType: extraction.reportType,
+        importedCount: returnItems.length,
+        skippedDuplicatesCount: stockResult.skipped,
+        dateRange: extraction.dateRange,
+        importedAt: new Date().toISOString()
+      });
+
+      logAudit(req.user ? req.user.id : 'system', 'RETURNS_REPORT_IMPORTED', 'STOCK', targetAccount.id, {
+        filename: originalFilename,
+        marketplace: effectiveMarketplace,
+        totalReturns: returnItems.length,
+        restocked: stockResult.processedRestock,
+        damaged: stockResult.processedDamaged,
+        exceptions: stockResult.exceptions,
+        skipped: stockResult.skipped
+      });
+
+      return res.json({
+        success: true,
+        reportCategory: 'returns',
+        message: `Successfully processed ${returnItems.length} returns: ${stockResult.processedRestock} sellable restocked, ${stockResult.processedDamaged} sent to damaged stock, ${stockResult.exceptions} exceptions flagged (${stockResult.skipped} duplicates skipped).`,
+        importedCount: returnItems.length,
+        skippedDuplicatesCount: stockResult.skipped,
+        stockImpact: stockResult,
+        accountId: targetAccount.id,
+        accountName: targetAccount.accountName,
+        marketplace: effectiveMarketplace,
+        dateRange: extraction.dateRange
+      });
+    }
 
     // Branch A: Amazon Daily Business Summary Report Pipeline
     if (extraction.isDailySummary) {
@@ -461,6 +726,14 @@ router.post('/import', requireAuth, requireRole(['Admin', 'Accounts']), upload.s
       }
     }
 
+    // Process automatic stock updates for order items
+    let stockImpact = { processed: 0, skipped: 0, exceptions: 0, restored: 0 };
+    try {
+      stockImpact = StockEngine.processOrderItems(records);
+    } catch (stockErr) {
+      console.warn('[Stock Order Update Error]', stockErr.message);
+    }
+
     // Record imported file checksum entry
     saveImportedChecksum({
       checksum,
@@ -488,6 +761,7 @@ router.post('/import', requireAuth, requireRole(['Admin', 'Accounts']), upload.s
       message: `Successfully imported ${importedCount} sales orders into '${targetAccount.accountName}' (${skippedDuplicatesCount} existing duplicate orders skipped).`,
       importedCount,
       skippedDuplicatesCount,
+      stockImpact,
       totalRecordsInFile: records.length,
       accountId: targetAccount.id,
       accountName: targetAccount.accountName,
@@ -503,6 +777,17 @@ router.post('/import', requireAuth, requireRole(['Admin', 'Accounts']), upload.s
       success: false,
       error: err.message
     });
+  }
+});
+
+// 4. Get Upload History
+router.get('/history', requireAuth, (req, res) => {
+  try {
+    const list = getImportedChecksums();
+    const sorted = [...list].sort((a, b) => new Date(b.importedAt || 0) - new Date(a.importedAt || 0));
+    res.json({ success: true, count: sorted.length, history: sorted });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

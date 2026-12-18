@@ -5,12 +5,18 @@
  */
 
 const AuthService = require('../auth/authService');
+const config = require('../config');
 const { db, TABLES } = require('./index');
 const { AccountRegistry } = require('../registry/accountRegistry');
 
 function seedDatabase(force = false) {
   // Always ensure the 14 platform-account entries from registry are synchronized
   AccountRegistry.syncRegistryToDb(db);
+
+  // Ensure demo stock inventory is initialized only in explicit Demo Mode or forced seeding
+  if (force || config.isDemoMode) {
+    seedStockData(db, force);
+  }
 
   // If users already exist and not forced, skip rest of seeding
   if (!force && db.count(TABLES.USERS) > 0) {
@@ -476,4 +482,173 @@ function seedDatabase(force = false) {
   console.log('[SEED] Cartman database populated successfully with multi-marketplace records.');
 }
 
-module.exports = { seedDatabase };
+function seedStockData(dbInstance, force = false) {
+  if (!force && !config.isDemoMode) return;
+  if (dbInstance.count(TABLES.PRODUCTS) > 0) return;
+
+  console.log('[SEED] Seeding initial Stock Master and inventory records...');
+
+  const initialProducts = [
+    {
+      name: 'Cartman Pro Wireless Earbuds',
+      sku: 'SKU-EARBUDS-01',
+      asin: 'B09V7YZ21M',
+      imageUrl: '',
+      openingStock: 120,
+      currentStock: 114,
+      reservedStock: 12,
+      damagedStock: 2,
+      minStockLevel: 25,
+      costPerUnit: 420.00,
+      packagingCost: 35.00,
+      otherCost: 15.00,
+      category: 'Audio',
+      status: 'active',
+      isDemo: true
+    },
+    {
+      name: 'Ergonomic Gaming Mouse RGB',
+      sku: 'SKU-MOUSE-RGB',
+      asin: 'B08L5PQ84N',
+      imageUrl: '',
+      openingStock: 80,
+      currentStock: 68,
+      reservedStock: 8,
+      damagedStock: 1,
+      minStockLevel: 20,
+      costPerUnit: 310.00,
+      packagingCost: 25.00,
+      otherCost: 10.00,
+      category: 'Computer Accessories',
+      status: 'active',
+      isDemo: true
+    },
+    {
+      name: 'Mechanical TKL Keyboard',
+      sku: 'SKU-KEYBOARD-M',
+      asin: 'B09C3XRT92',
+      imageUrl: '',
+      openingStock: 30,
+      currentStock: 8,
+      reservedStock: 4,
+      damagedStock: 0,
+      minStockLevel: 15,
+      costPerUnit: 890.00,
+      packagingCost: 65.00,
+      otherCost: 25.00,
+      category: 'Computer Accessories',
+      status: 'active',
+      isDemo: true
+    },
+    {
+      name: '7-in-1 Aluminium Type-C Hub',
+      sku: 'SKU-USBC-HUB7',
+      asin: 'B07Z8KLP19',
+      imageUrl: '',
+      openingStock: 150,
+      currentStock: 142,
+      reservedStock: 10,
+      damagedStock: 3,
+      minStockLevel: 30,
+      costPerUnit: 540.00,
+      packagingCost: 30.00,
+      otherCost: 12.00,
+      category: 'Cables & Hubs',
+      status: 'active',
+      isDemo: true
+    },
+    {
+      name: '65W GaN Fast Charger Dual Port',
+      sku: 'SKU-CHARGER-65W',
+      asin: 'B09W2YTK51',
+      imageUrl: '',
+      openingStock: 40,
+      currentStock: 0,
+      reservedStock: 0,
+      damagedStock: 0,
+      minStockLevel: 15,
+      costPerUnit: 380.00,
+      packagingCost: 20.00,
+      otherCost: 10.00,
+      category: 'Power & Adapters',
+      status: 'active',
+      isDemo: true
+    }
+  ];
+
+  const now = Date.now();
+  for (let i = 0; i < initialProducts.length; i++) {
+    const prod = dbInstance.insert(TABLES.PRODUCTS, initialProducts[i]);
+
+    // Record initial Opening Stock In movement
+    dbInstance.insert(TABLES.STOCK_MOVEMENTS, {
+      productId: prod.id,
+      sku: prod.sku,
+      productName: prod.name,
+      type: 'STOCK_IN',
+      quantity: prod.openingStock,
+      quantityIn: prod.openingStock,
+      quantityOut: 0,
+      previousStock: 0,
+      newStock: prod.openingStock,
+      source: 'manual',
+      referenceId: 'OPENING-STOCK-2026',
+      supplier: 'National Electronics Corp',
+      unitCost: prod.costPerUnit,
+      reason: 'Initial Opening Inventory',
+      notes: 'Initial warehouse opening stock setup',
+      movementKey: `SEED_IN_${prod.sku}`,
+      createdAt: new Date(now - 30 * 86400000).toISOString()
+    });
+
+    // If stock decreased from opening stock to current stock, log movement
+    const diff = prod.openingStock - prod.currentStock;
+    if (diff > 0) {
+      dbInstance.insert(TABLES.STOCK_MOVEMENTS, {
+        productId: prod.id,
+        sku: prod.sku,
+        productName: prod.name,
+        type: 'AMAZON_ORDER',
+        quantity: diff,
+        quantityIn: 0,
+        quantityOut: diff,
+        previousStock: prod.openingStock,
+        newStock: prod.currentStock,
+        source: 'Amazon Order',
+        referenceId: `AMZ-INIT-${1000 + i}`,
+        unitCost: prod.costPerUnit,
+        reason: 'Amazon Order Dispatches',
+        notes: `Dispatched customer orders via Amazon FBA / Easy Ship`,
+        movementKey: `SEED_OUT_${prod.sku}`,
+        createdAt: new Date(now - 10 * 86400000).toISOString()
+      });
+    }
+
+    if (prod.damagedStock > 0) {
+      dbInstance.insert(TABLES.STOCK_MOVEMENTS, {
+        productId: prod.id,
+        sku: prod.sku,
+        productName: prod.name,
+        type: 'RETURN_DAMAGED',
+        quantity: prod.damagedStock,
+        quantityIn: prod.damagedStock,
+        quantityOut: 0,
+        previousStock: prod.currentStock,
+        newStock: prod.currentStock,
+        previousDamaged: 0,
+        newDamaged: prod.damagedStock,
+        source: 'Amazon Return',
+        referenceId: `RET-INIT-${2000 + i}`,
+        unitCost: prod.costPerUnit,
+        reason: 'Customer Damaged Return in Transit',
+        notes: `FBA Courier Inward Return damaged in transit`,
+        movementKey: `SEED_RET_${prod.sku}`,
+        createdAt: new Date(now - 5 * 86400000).toISOString()
+      });
+    }
+  }
+
+  console.log('[SEED] Stock products & movement history populated.');
+}
+
+module.exports = { seedDatabase, seedStockData };
